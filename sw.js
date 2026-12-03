@@ -28,8 +28,9 @@ self.addEventListener("install", (e) => {
     self.skipWaiting();
 });
 
+// Every app on taylordrummond.org shares one cache list: delete only this app's old caches.
 self.addEventListener("activate", (e) => {
-    e.waitUntil(caches.keys().then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k)))));
+    e.waitUntil(caches.keys().then((keys) => Promise.all(keys.filter((k) => k.startsWith(CACHE.replace(/\d+$/, "")) && k !== CACHE).map((k) => caches.delete(k)))));
     self.clients.claim();
 });
 
