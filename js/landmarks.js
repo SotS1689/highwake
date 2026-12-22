@@ -722,48 +722,144 @@ export class Landmarks {
     _storm() {
         this.stormC = new THREE.Vector3(9600, 2600, 6600);
         const rand = mulberry32(909);
-        const list = [];
-        for (let i = 0; i < 700; i++) {
-            const a = rand() * 6.28;
-            const r = 1300 + rand() * 1200;
-            const y = (rand() - 0.5) * 2600 * (1 - Math.abs(r - 1900) / 1500);
-            list.push({ p: [Math.cos(a) * r, y, Math.sin(a) * r], s: 380 + rand() * 520, a: 0.85, tint: 0.65 + rand() * 0.35 });
+        const list = [], TAU = Math.PI * 2;
+        const puff = (a, r, y, s, h, tint, alpha = 0.96, k = Math.floor(rand() * 5), w = 0.8) =>
+            list.push({ p: [Math.cos(a) * r, y, Math.sin(a) * r], s, a: alpha, tint, h, k, w });
+        // the wall around the eye: five towering ropes of cloud, twisted together and leaning
+        // outward as they climb, with dark clefts between them
+        const ROPES = 5;
+        for (let i = 0; i < 430; i++) {
+            const t = Math.pow(rand(), 0.85), rope = i % ROPES;
+            const across = (rand() + rand() - 1);
+            const a = (rope / ROPES) * TAU + t * 1.9 + across * 0.52;
+            const bulge = 1 - Math.abs(across);
+            const r = 1330 + 560 * t * t + bulge * 330 + rand() * 90;
+            puff(a, r, -1050 + t * 2250, 470 + rand() * 380 + t * 160, 0.08 + t * 0.62 + bulge * 0.2, 0.95 - t * 0.3);
         }
-        // the anvil spreading out over the top
-        for (let i = 0; i < 120; i++) {
-            const a = rand() * 6.28, r = 1000 + rand() * 2200;
-            list.push({ p: [Math.cos(a) * r, 1250 + rand() * 300, Math.sin(a) * r], s: 600 + rand() * 600, a: 0.7, tint: 0.5 });
+        // the anvil: a broad, pale, flat-topped spread over everything
+        for (let i = 0; i < 170; i++) {
+            const a = rand() * TAU, f = Math.sqrt(rand()), r = 1250 + f * 2300;
+            const thin = rand() < f * 0.6;
+            puff(a, r, 1230 + (1 - f) * 260 + rand() * 90, 520 + rand() * 520, 0.55 + (1 - f) * 0.35, 0.5, thin ? 0.55 : 0.8, thin ? 5 : undefined, thin ? 0.4 : 0.5);
         }
-        // a wall of cloud below the eye, so it reads as a funnel
-        for (let i = 0; i < 70; i++) {
-            const a = rand() * 6.28, r = rand() * 1500;
-            list.push({ p: [Math.cos(a) * r, -1100 - rand() * 600, Math.sin(a) * r], s: 500 + rand() * 500, a: 0.8, tint: 0.7 });
+        // four arms of lower cloud winding in from far out
+        for (let i = 0; i < 230; i++) {
+            const t = rand(), arm = i % 4;
+            const a = (arm / 4) * TAU - t * 2.1 + (rand() - 0.5) * 0.16, r = 1750 + t * 2700 + (rand() - 0.5) * 340;
+            const h = rand() * rand();
+            puff(a, r, -960 + h * (760 - t * 420) - t * 90, 380 + rand() * 420 * (1.15 - t * 0.5), 0.12 + h * 0.8, 0.9 - t * 0.35);
+        }
+        // the shelf: a low, dark, level base
+        for (let i = 0; i < 110; i++) {
+            const a = rand() * TAU, r = 1150 + rand() * 900;
+            puff(a, r, -1190 + rand() * 90, 480 + rand() * 300, 0, 1, 0.95, undefined, 0.42);
         }
         this.stormGroup = new THREE.Group();
         this.stormGroup.position.copy(this.stormC);
         this.scene.add(this.stormGroup);
-        this.stormFlash = { value: 0 };
+        this.stormFlash = { uFlash: { value: 0 }, uFlashPos: { value: new THREE.Vector3() } };
         this.stormLayer = this.sky.makeLayer(list, this.stormGroup, this.stormFlash);
-        this.bolt = null;
+
+        // curtains of rain trailing from the shelf into the sea of clouds
+        this.rainU = { uNoise: { value: this.sky.noiseTex }, uTime: shared.uTime, uCol: this.sky.seaU.uShade, uFar: this.sky.seaU.uFar, uFlash: this.stormFlash.uFlash };
+        const rainMat = new THREE.ShaderMaterial({
+            uniforms: this.rainU, transparent: true, depthWrite: false, side: THREE.DoubleSide, fog: false,
+            vertexShader: `varying vec2 vUv; varying float vD, vFace; void main(){ vUv = uv; vec4 mv = modelViewMatrix * vec4(position, 1.0); vD = length(mv.xyz); vFace = abs(dot(normalize(normalMatrix * normal), mv.xyz / vD)); gl_Position = projectionMatrix * mv; }`,
+            fragmentShader: `uniform sampler2D uNoise; uniform float uTime, uFlash; uniform vec3 uCol, uFar; varying vec2 vUv; varying float vD, vFace;
+                void main(){
+                    float veil = smoothstep(0.42, 0.72, texture2D(uNoise, vec2(vUv.x * 2.0, vUv.y * 0.12 + uTime * 0.01)).r);
+                    float strand = texture2D(uNoise, vec2(vUv.x * 14.0 + vUv.y * 0.5, vUv.y * 0.35 + uTime * 0.16)).g;
+                    float a = veil * (0.35 + 0.65 * smoothstep(0.35, 0.7, strand)) * smoothstep(0.0, 0.35, vUv.y) * smoothstep(1.0, 0.9, vUv.y) * smoothstep(0.0, 0.35, vFace) * 0.6;
+                    if (a < 0.004) discard;
+                    vec3 col = mix(uCol * vec3(0.42, 0.48, 0.6) + vec3(0.3, 0.36, 0.5) * uFlash * 0.4, uFar, 1.0 - exp(-vD * 0.00005));
+                    gl_FragColor = vec4(col, a);
+                    ${SHADER_END}
+                }`,
+        });
+        for (const [r0, r1] of [[1500, 1380], [1850, 1700]]) {
+            const rain = new THREE.Mesh(new THREE.CylinderGeometry(r0, r1, 1300, 64, 1, true), rainMat);
+            rain.position.y = -1800;
+            rain.renderOrder = 4;
+            this.stormGroup.add(rain);
+        }
+
+        // lightning: a ribbon that always faces the viewer, a white core inside a blue glow
+        this.boltMat = new THREE.ShaderMaterial({
+            uniforms: { uPower: { value: 0 } }, transparent: true, depthWrite: false, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, fog: false,
+            vertexShader: `attribute vec3 aDir; attribute vec2 aSide; varying float vS, vB;
+                void main(){
+                    vec4 mv = modelViewMatrix * vec4(position, 1.0);
+                    vec3 side = cross(normalize(mat3(modelViewMatrix) * aDir), normalize(mv.xyz));
+                    float w = max(26.0, -mv.z * 0.007) * aSide.y;       // never thinner than a few pixels
+                    mv.xyz += side / max(length(side), 0.2) * aSide.x * w;
+                    vS = aSide.x; vB = aSide.y;
+                    gl_Position = projectionMatrix * mv;
+                }`,
+            fragmentShader: `uniform float uPower; varying float vS, vB;
+                void main(){
+                    float d = abs(vS), core = smoothstep(0.2, 0.08, d), glow = pow(1.0 - d, 3.0);
+                    gl_FragColor = vec4((vec3(5.0, 5.4, 6.5) * core + vec3(0.35, 0.55, 1.3) * glow) * uPower * vB, 1.0);
+                }`,
+        });
+        this.bolt = new THREE.Mesh(new THREE.BufferGeometry(), this.boltMat);
+        this.bolt.frustumCulled = false;
+        this.bolt.renderOrder = 7;
+        this.bolt.visible = false;
+        this.stormGroup.add(this.bolt);
+        this._boltShape();
         this.boltTimer = 2;
-        this.boltMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(4, 4.5, 6), toneMapped: false, transparent: true });
+        this.flashAge = 99;
+        this.flashSize = 1;
     }
 
+    // A new forked bolt from inside the wall down into the sea of clouds. Returns its top.
+    _boltShape() {
+        const rand = Math.random, pos = [], dir = [], side = [], idx = [];
+        const ribbon = (pts, w0, w1) => {
+            for (let i = 0; i < pts.length; i++) {
+                const d = pts[Math.min(i + 1, pts.length - 1)].clone().sub(pts[Math.max(i - 1, 0)]).normalize();
+                const w = w0 + (w1 - w0) * (i / (pts.length - 1)), v = pos.length / 3;
+                for (const s of [-1, 1]) { pos.push(pts[i].x, pts[i].y, pts[i].z); dir.push(d.x, d.y, d.z); side.push(s, w); }
+                if (i) idx.push(v - 2, v - 1, v, v, v - 1, v + 1);
+            }
+        };
+        const walk = (p, head, n, step, w0, w1, forks) => {
+            const pts = [p.clone()];
+            for (let i = 0; i < n; i++) {
+                p = p.clone().addScaledVector(head, step * (0.6 + rand() * 0.8)).add(new THREE.Vector3((rand() - 0.5) * step * 1.3, (rand() - 0.5) * step * 0.4, (rand() - 0.5) * step * 1.3));
+                pts.push(p);
+                if (forks && rand() < 0.2) {
+                    const out = new THREE.Vector3((rand() - 0.5) * 2, -0.75 - rand() * 0.5, (rand() - 0.5) * 2).normalize();
+                    walk(p, out, 5 + Math.floor(rand() * 9), step * 0.8, w0 * 0.55, 0.1, forks - 1);
+                }
+            }
+            ribbon(pts, w0, w1);
+        };
+        const a = rand() * 6.28, r = 1750 + rand() * 650;
+        const top = new THREE.Vector3(Math.cos(a) * r, -450 + rand() * 500, Math.sin(a) * r);
+        walk(top, new THREE.Vector3((rand() - 0.5) * 0.5, -1, (rand() - 0.5) * 0.5).normalize(), 30, 72, 1, 0.75, 2);
+        const g = new THREE.BufferGeometry();
+        g.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
+        g.setAttribute("aDir", new THREE.Float32BufferAttribute(dir, 3));
+        g.setAttribute("aSide", new THREE.Float32BufferAttribute(side, 2));
+        g.setIndex(idx);
+        this.bolt.geometry.dispose();
+        this.bolt.geometry = g;
+        return top;
+    }
+
+    // Either a bolt, or (half the time) a flicker deep inside the cloud with no bolt to see
     _boltStrike() {
-        const rand = Math.random;
-        const a = rand() * 6.28, r = 1400 + rand() * 800;
-        let p = new THREE.Vector3(Math.cos(a) * r, 700, Math.sin(a) * r);
-        const pts = [p.clone()];
-        for (let i = 0; i < 14; i++) {
-            p = p.clone().add(new THREE.Vector3((rand() - 0.5) * 140, -100 - rand() * 60, (rand() - 0.5) * 140));
-            pts.push(p);
-        }
-        if (this.bolt) { this.stormGroup.remove(this.bolt); this.bolt.geometry.dispose(); }
-        this.bolt = new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts, false, "catmullrom", 0.1), 60, 3.5, 4, false), this.boltMat);
-        this.stormGroup.add(this.bolt);
-        this.boltLife = 0.35;
-        this.stormFlash.value = 1;
-        return this.stormGroup.localToWorld(pts[3].clone());
+        const hidden = Math.random() < 0.5;
+        let at;
+        if (hidden) { const a = Math.random() * 6.28, r = 1500 + Math.random() * 500; at = new THREE.Vector3(Math.cos(a) * r, -700 + Math.random() * 1700, Math.sin(a) * r); }
+        else at = this._boltShape();
+        this.bolt.visible = !hidden;
+        this.flashAge = 0;
+        this.flashSize = hidden ? 0.6 : 1;
+        this.stormGroup.updateMatrixWorld();
+        this.stormFlash.uFlashPos.value.copy(this.stormGroup.localToWorld(at.clone()));
+        return this.stormFlash.uFlashPos.value.clone();
     }
 
     _eyeShrine() {
@@ -931,15 +1027,16 @@ export class Landmarks {
 
         // storm turns; lightning
         this.stormGroup.rotation.y += dt * 0.03;
-        this.stormFlash.value = Math.max(0, this.stormFlash.value - dt * 3);
         let strike = null;
         this.boltTimer -= dt;
         if (this.boltTimer <= 0) { this.boltTimer = 1.5 + Math.random() * 4; strike = this._boltStrike(); }
-        if (this.bolt) {
-            this.boltLife -= dt;
-            this.boltMat.opacity = Math.max(0, this.boltLife / 0.35) * (Math.random() < 0.3 ? 0.3 : 1);
-            if (this.boltLife <= 0) this.bolt.visible = false;
-        }
+        // one bright stroke, a single dimmer return stroke, then an afterglow (kept to two
+        // pulses, gently eased, so it never strobes)
+        const age = (this.flashAge += dt);
+        const pulse = Math.exp(-age * 9) + (age > 0.36 ? 0.45 * Math.exp(-(age - 0.36) * 7) : 0);
+        this.stormFlash.uFlash.value = pulse > 0.004 ? pulse * this.flashSize : 0;
+        this.boltMat.uniforms.uPower.value = Math.min(1, pulse * 1.3);
+        if (age > 0.9) this.bolt.visible = false;
         this.eyeCrystal.rotation.y += dt * 0.2;
         this.eyeCrystal.position.y = this.stormC.y + Math.sin(t * 0.5) * 10;
 

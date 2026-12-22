@@ -270,6 +270,8 @@ export class FinalPass extends Pass {
                     vec2 tuv = (i0 + vec2(float(i), float(j)) + 0.5) * uCTexel;
                     float bw = (i == 0 ? 1.0 - f.x : f.x) * (j == 0 ? 1.0 - f.y : f.y) + 1e-3;
                     float rel = abs(lz(tuv) - z0) / max(min(lz(tuv), z0), 1.0);
+                    // (far off, a plain blend: there it only softens cloud against cloud)
+                    rel *= smoothstep(2500.0, 700.0, min(lz(tuv), z0));
                     float w = bw / (0.01 + rel * rel * 400.0);
                     acc += texture2D(tCloud, tuv) * w; ws += w;
                 }

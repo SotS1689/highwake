@@ -4,24 +4,32 @@
 
 import * as THREE from "three";
 import { shared, SHADER_END } from "./gfx.js";
-import { LAND_N, LAND_SIZE, GROUND_Y } from "./landgen.js";
+import { LAND_N, LAND_SIZE, GROUND_Y, RIVER_N } from "./landgen.js";
 import { CLOUD_GLSL } from "./sky.js";
 
 export function generateLandAsync(seed = 77) {
     return new Promise((resolve, reject) => {
         const w = new Worker(new URL("./land.worker.js", import.meta.url), { type: "module" });
-        w.onmessage = (ev) => { w.terminate(); resolve(ev.data.data); };
+        w.onmessage = (ev) => { w.terminate(); resolve(ev.data); };
         w.onerror = reject;
         w.postMessage({ seed });
     });
 }
 
 export class Land {
-    constructor(scene, data, sky) {
+    constructor(scene, { data, rivers }, sky) {
         const tex = new THREE.DataTexture(data, LAND_N, LAND_N, THREE.RGBAFormat, THREE.HalfFloatType);
         tex.magFilter = tex.minFilter = THREE.LinearFilter;
         tex.wrapS = tex.wrapT = THREE.ClampToEdgeWrapping;
         tex.needsUpdate = true;
+        // distance to the nearest river bank: over one half is water
+        const riv = new THREE.DataTexture(rivers, RIVER_N, RIVER_N, THREE.RedFormat, THREE.UnsignedByteType);
+        riv.magFilter = THREE.LinearFilter;
+        riv.minFilter = THREE.LinearMipmapLinearFilter;
+        riv.generateMipmaps = true;
+        riv.anisotropy = 4;
+        riv.unpackAlignment = 1;
+        riv.needsUpdate = true;
 
         // a grid that is dense under the play area and stretches out to the horizon
         const G = 320, HALF = LAND_SIZE / 2;
@@ -41,7 +49,7 @@ export class Land {
         geo.setIndex(idx);
 
         this.u = {
-            uLand: { value: tex }, uNoise: { value: sky.noiseTex }, uTime: shared.uTime,
+            uLand: { value: tex }, uRiver: { value: riv }, uNoise: { value: sky.noiseTex }, uTime: shared.uTime,
             uSunDir: shared.uSunDir, uLightDir: { value: new THREE.Vector3(0, 1, 0) }, uLightCol: { value: new THREE.Color() },
             uSkyCol: { value: new THREE.Color() }, uHaze: shared.uHaze, uCam: { value: new THREE.Vector3() },
             uGlow: shared.uGlow, uSunColor: shared.uSunColor, uCover: sky.seaU.uCover,
@@ -62,7 +70,7 @@ export class Land {
                     gl_Position = projectionMatrix * viewMatrix * vec4(p, 1.0);
                 }`,
             fragmentShader: `
-                uniform sampler2D uLand, uNoise; uniform float uTime, uGlow, uCover;
+                uniform sampler2D uLand, uNoise, uRiver; uniform float uTime, uGlow, uCover;
                 uniform vec3 uSunDir, uLightDir, uLightCol, uSkyCol, uHaze, uCam, uSunColor;
                 varying vec3 vW; varying vec2 vUv;
                 ${CLOUD_GLSL}
@@ -75,11 +83,18 @@ export class Land {
                     float h = d.r, slope = 1.0 - N.y;
                     vec2 p = vW.xz;
                     float n1 = texture(uNoise, p * 0.00021).a, n2 = texture(uNoise, p * 0.0011).r;
-                    float n3 = texture(uNoise, p * 0.0047).g, n4 = texture(uNoise, p * 0.019).b;
+                    // two copies at unrelated angles and sizes, so the ground never shows a repeating tile
+                    vec2 q = vec2(p.x * 0.819 - p.y * 0.574, p.x * 0.574 + p.y * 0.819);
+                    float n3 = clamp(0.5 + (texture(uNoise, p * 0.0031).g + texture(uNoise, q * 0.00071).g - 1.0) * 0.85, 0.0, 1.0), n4 = texture(uNoise, p * 0.019).b;
                     float dist = length(vW - uCam);
                     // ground cover by moisture, height and slope
-                    float m = d.a + (n2 - 0.5) * 0.35;
-                    vec3 dry = vec3(0.20, 0.17, 0.09), grass = vec3(0.075, 0.12, 0.035), jungle = vec3(0.02, 0.058, 0.026);
+                    float bank = texture(uRiver, vUv).r - 0.502;
+                    float lakeD = d.g - d.r;
+                    float lake = smoothstep(-0.5, 0.5, lakeD / max(fwidth(lakeD), 0.5));
+                    float river = smoothstep(-0.7, 0.7, bank / max(fwidth(bank), 0.004)) * (1.0 - lake);
+                    // green country along the rivers
+                    float m = d.a + (n2 - 0.5) * 0.35 + smoothstep(-0.5, -0.05, bank) * 0.12;
+                    vec3 dry = vec3(0.23, 0.185, 0.095), grass = mix(vec3(0.085, 0.14, 0.035), vec3(0.13, 0.15, 0.045), n1), jungle = vec3(0.02, 0.062, 0.022);
                     vec3 col = mix(dry, grass, smoothstep(0.15, 0.45, m));
                     float forest = smoothstep(0.42, 0.62, m + (n3 - 0.5) * 0.5);
                     col = mix(col, jungle, forest);
@@ -89,7 +104,7 @@ export class Land {
                     col = mix(col, rock, rockF);
                     float snow = smoothstep(2700.0, 3300.0, h + (n1 - 0.5) * 900.0 + n4 * 200.0) * (1.0 - smoothstep(0.5, 0.75, slope));
                     col = mix(col, vec3(0.82, 0.86, 0.92), snow);
-                    col = mix(col, vec3(0.42, 0.37, 0.26), smoothstep(30.0, 4.0, h) * (1.0 - step(h, -1.0)));
+                    col = mix(col, vec3(0.42, 0.37, 0.26), smoothstep(26.0, 4.0, h) * smoothstep(-6.0, 0.0, h) * (1.0 - river));
                     // light: sun (or moon), sky fill, and the shadows of the cloud deck far above
                     vec3 L = normalize(uLightDir);
                     vec2 sp = p + L.xz / max(L.y, 0.15) * (-20.0 - vW.y);
@@ -97,11 +112,10 @@ export class Land {
                     float dif = max(dot(N, L), 0.0) * shade;
                     vec3 lit = col * (uLightCol * dif * 0.6 + uSkyCol * (0.5 + 0.5 * N.y) * 0.6);
                     // water: ocean, lakes and the rivers that wind between them
-                    float lakeD = d.g - d.r;
-                    float wet = max(step(0.5, lakeD), smoothstep(0.08, 0.35, d.b) * (1.0 - snow));
+                    float wet = max(lake, river * (1.0 - snow * 0.8));
                     if (wet > 0.0) {
                         vec3 deep = vec3(0.006, 0.03, 0.06), shallow = vec3(0.02, 0.12, 0.13);
-                        vec3 wc = mix(shallow, deep, smoothstep(5.0, 120.0, lakeD));
+                        vec3 wc = mix(shallow, deep, max(smoothstep(5.0, 120.0, lakeD), river * smoothstep(0.0, 0.35, bank) * 0.8));
                         vec3 wn = normalize(vec3((n4 - 0.5) * 0.12, 1.0, (texture(uNoise, p * 0.023 + uTime * 0.002).r - 0.5) * 0.12));
                         vec3 V = normalize(uCam - vW);
                         float fres = 0.02 + 0.98 * pow(1.0 - max(dot(V, wn), 0.0), 5.0);
@@ -111,7 +125,7 @@ export class Land {
                     }
                     // bioluminescent forests and rivers by night
                     float spark = smoothstep(0.62, 0.8, n4) * smoothstep(0.55, 0.75, n3);
-                    lit += vec3(0.1, 0.75, 1.0) * uGlow * uGlow * (forest * spark * 0.14 + wet * d.b * 0.1 + forest * 0.006);
+                    lit += vec3(0.1, 0.75, 1.0) * uGlow * uGlow * (forest * spark * 0.14 + river * 0.1 + forest * 0.006);
                     // the long blue haze of 12 km of air
                     float T = exp(-dist / 55000.0);
                     vec3 air = uHaze * vec3(0.42, 0.52, 0.7);

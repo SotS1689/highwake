@@ -2,7 +2,7 @@
 // glow-capable material and a small geometry builder.
 
 import * as THREE from "three";
-import { makeNoise } from "./noise.js";
+import { makeNoise, mulberry32 } from "./noise.js";
 
 export const shared = {
     uTime: { value: 0 },
@@ -145,28 +145,65 @@ export function makeNoiseTexture(size = 256) {
 }
 
 // Soft cumulus puff for billboard clouds
-export function makePuffTexture(size = 256) {
-    const cv = document.createElement("canvas");
-    cv.width = cv.height = size;
-    const g = cv.getContext("2d");
-    const n = makeNoise(99);
-    const img = g.createImageData(size, size);
-    for (let y = 0; y < size; y++) {
-        for (let x = 0; x < size; x++) {
-            const u = (x / size) * 2 - 1, v = (y / size) * 2 - 1;
-            const r = Math.hypot(u, v * 1.15);
-            const billow = n.fbm(u * 2.2, v * 2.2, 0.5, 5) * 0.55;
-            let a = 1 - (r + billow * 0.6);
-            a = Math.max(0, Math.min(1, a * 1.8));
-            a = a * a * (3 - 2 * a);
-            const i = (y * size + x) * 4;
-            img.data[i] = img.data[i + 1] = img.data[i + 2] = 255;
-            img.data[i + 3] = a * 255;
+export function makePuffTexture(size = 192) {
+    const COLS = 4, ROWS = 2, W = size * COLS, H = size * ROWS;
+    const data = new Uint8Array(W * H * 4), n = makeNoise(99), rand = mulberry32(2718);
+    const z = new Float32Array(size * size);
+    for (let tile = 0; tile < COLS * ROWS; tile++) {
+        const streak = tile === 5, soft = tile > 5;
+        // each cloud is a heap of balls: big ones low in the middle, small ones around the crown
+        const balls = [];
+        if (streak) for (let i = 0; i < 12; i++) { const x = (i / 11 - 0.5) * 1.35; balls.push([x, (rand() - 0.5) * 0.16, (0.14 + rand() * 0.16) * (1 - Math.abs(x) * 0.6)]); }
+        else if (soft) for (let i = 0; i < 7; i++) balls.push([(rand() - 0.5) * 0.5, (rand() - 0.5) * 0.45, 0.4 + rand() * 0.14]);
+        else {
+            const lean = (rand() - 0.5) * 0.5, tall = 0.5 + rand() * 0.5;
+            for (let i = 0; i < 24; i++) {
+                const x = (rand() * 2 - 1) * 0.62, top = tall * (1 - Math.abs(x - lean * 0.5) * 1.1);
+                balls.push([x, -0.34 + rand() * Math.max(0.08, top), (0.15 + rand() * 0.19) * (1 - Math.abs(x) * 0.55)]);
+            }
+        }
+        const ox = tile * 7.3;
+        for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+            const u = ((x + 0.5) / size) * 2 - 1, v = ((y + 0.5) / size) * 2 - 1;
+            const wob = n.fbm(u * 3 + ox, v * 3, 0.5, 4);
+            const uu = u + wob * 0.09, vv = v + n.noise3(u * 4 + ox, v * 4, 8.5) * 0.05;
+            let h = 0;
+            for (const [bx, by, r] of balls) {
+                const d2 = ((uu - bx) ** 2 + (vv - by) ** 2) / (r * r);
+                if (d2 < 1) { const b = Math.sqrt(1 - d2) * r; h = Math.max(h, b) + Math.min(h, b) * 0.22; }
+            }
+            z[y * size + x] = Math.max(0, h * (soft ? 1 : 1 + wob * 0.8) - (soft ? 0 : 0.015));
+        }
+        const tx = (tile % COLS) * size, ty = Math.floor(tile / COLS) * size;
+        // the shape is read from a blurred copy, so the shading is broad and soft, not pebbly
+        const b = z.slice(), tmp = new Float32Array(z.length), BR = 5;
+        for (let pass = 0; pass < 2; pass++) for (const [src, dst, sx, sy] of [[b, tmp, 1, 0], [tmp, b, 0, 1]]) {
+            for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+                let s = 0;
+                for (let q = -BR; q <= BR; q++) s += src[Math.min(size - 1, Math.max(0, y + q * sy)) * size + Math.min(size - 1, Math.max(0, x + q * sx))];
+                dst[y * size + x] = s / (2 * BR + 1);
+            }
+        }
+        const at = (x, y) => b[Math.min(size - 1, Math.max(0, y)) * size + Math.min(size - 1, Math.max(0, x))];
+        for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+            const u = ((x + 0.5) / size) * 2 - 1, v = ((y + 0.5) / size) * 2 - 1, h = z[y * size + x] * 0.45 + at(x, y) * 0.55;
+            const k = (size / 2) / 6;       // slope of the heap, over a few texels so it stays soft
+            let nx = -(at(x + 3, y) - at(x - 3, y)) * k, ny = -(at(x, y + 3) - at(x, y - 3)) * k;
+            if (h <= 0) { nx += u; ny += v; }
+            const l = Math.hypot(nx, ny, 0.8), rim = Math.min(1, Math.max(0, (1 - Math.max(Math.abs(u), Math.abs(v))) * 8));
+            let a = Math.min(1, h / (soft ? 0.7 : streak ? 0.24 : 0.3));
+            if (soft) a = Math.min(1, Math.max(0, (1 - Math.hypot(u, v * 1.15) - n.fbm(u * 2.2 + tile * 9, v * 2.2, 0.5, 5) * 0.33) * 1.8));
+            a = a * a * (3 - 2 * a) * rim;
+            const i = ((ty + y) * W + tx + x) * 4;
+            data[i] = (nx / l * 0.5 + 0.5) * 255; data[i + 1] = (ny / l * 0.5 + 0.5) * 255;
+            data[i + 2] = Math.min(1, h * 1.8) * 255; data[i + 3] = a * 255;
         }
     }
-    g.putImageData(img, 0, 0);
-    const tex = new THREE.CanvasTexture(cv);
-    tex.colorSpace = THREE.NoColorSpace;
+    const tex = new THREE.DataTexture(data, W, H, THREE.RGBAFormat);
+    tex.magFilter = THREE.LinearFilter;
+    tex.minFilter = THREE.LinearMipmapLinearFilter;
+    tex.generateMipmaps = true;
+    tex.needsUpdate = true;
     return tex;
 }
 

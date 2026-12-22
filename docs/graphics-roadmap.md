@@ -56,6 +56,9 @@ Direction: painterly-cinematic, 60 fps on desktops and good laptops, with lower 
   - Island rock and grass: triplanar projections that add under 5% are skipped (about a third of the texture lookups), anisotropy 4. The sky dome and the land far below are drawn after the islands, so hidden pixels of them are never shaded.
   - Not yet measured on a quiet machine: the last timings were taken while something else was using the graphics card.
 - A browser drawing without the graphics card (software rendering) is detected and the player is told to turn on hardware acceleration.
+- **Fuller clouds** (`js/sky.js`, `makePuffTexture` in `js/gfx.js`): eight cloud pictures that also store which way each part faces, so clouds are lit by the real sun (or moon), stand upright however the camera rolls, and come as heaps, towers, streaks and scraps. A depth-only twin of each cloud layer keeps the sea of clouds from being drawn over clouds that stand in front of it. High feathery cloud is painted in the sky dome.
+- **The Stormeye** (`_storm` in `js/landmarks.js`): five twisted ropes of cloud around the eye, an anvil on top, four arms winding in below, a dark shelf and rain curtains. Lightning is a forked ribbon that lights the cloud around it; half the strikes are flickers inside the cloud. Each strike is two eased pulses, never a strobe.
+- **Rivers** (`drawRivers` in `js/landgen.js`): routed as before, then eased into curves with meanders and drawn into a 2048 map of distance to the bank. Lake shores follow the ground, and ponds under 24 cells are filled in.
 
 ## Next, in order
 1. **Compress the models** (`dragon.glb` 2.6 MB, `creatures.glb` 1.7 MB) with meshopt or Draco. Needs a tool such as gltf-transform installed from npm.
