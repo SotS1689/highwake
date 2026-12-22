@@ -254,6 +254,7 @@ export function blossomGeometry(leaves, count, seed, cell) {
     let maxR = 0;
     for (let i = 0; i < P.count; i++) maxR = Math.max(maxR, Math.hypot(P.getX(i) - c.x, (P.getY(i) - c.y) * 1.4, P.getZ(i) - c.z));
     for (let i = 0; i < P.count; i++) {
+        if (PH && PH.getX(i) >= 1) continue;   // a far-off version of a sprig
         const r = Math.hypot(P.getX(i) - c.x, (P.getY(i) - c.y) * 1.4, P.getZ(i) - c.z);
         if (r < maxR * 0.55) continue;
         if (N.getY(i) > -0.3) up.push(i);
@@ -285,6 +286,7 @@ export function blossomGeometry(leaves, count, seed, cell) {
             const i = down[Math.floor(rand() * down.length)];
             src = i;
             p.set(P.getX(i), P.getY(i), P.getZ(i));
+            if (S) p.lerp(o.fromBufferAttribute(S, i), 0.35);   // in among the leaves, not at the picture's corner
             const L = s * 1.3;
             for (let q = 0; q < 2; q++) {
                 const ang = rand() * Math.PI + q * Math.PI / 2;
@@ -299,6 +301,7 @@ export function blossomGeometry(leaves, count, seed, cell) {
         src = i;
         n.set(N.getX(i), N.getY(i), N.getZ(i)).normalize();
         p.set(P.getX(i), P.getY(i), P.getZ(i));
+        if (S) p.lerp(o.fromBufferAttribute(S, i), 0.35);
         if (STAND.includes(cell)) {
             // stands on the leaves, leaning out of the crown: the card's bottom edge at the stem
             const axis = n.clone().multiplyScalar(0.45).add(Y).normalize();
@@ -403,9 +406,9 @@ export function blossomMaterial() {
                 // otherworldly flowers are lit from within: hearts and accents most, more at night
                 totalEmissiveRadiance += diffuseColor.rgb * (0.16 + 0.5 * bt.g + 0.2 * bt.b + uGlow * uGlow * (1.4 + 1.2 * bt.g)) * vOpen;`);
     };
-    m.customProgramCacheKey = () => "blossom2";
+    m.customProgramCacheKey = () => "blossom3";
     m.userData.windHeight = 100;   // sway with the (100 m tall) trees they grow on
-    m.userData.cards = true;       // and ride the leaf card each one grows on
+    m.userData.cards = m.userData.limbs = true;       // and ride the leaf card each one grows on
     return addWind(m, 1, false);
 }
 

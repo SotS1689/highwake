@@ -20,7 +20,7 @@
 # Game space is +y up; Blender gets (x, -z, y), which the glTF exporter turns back.
 
 import bpy, math, sys, os, random, traceback
-from mathutils import Vector, Matrix, Quaternion
+from mathutils import Vector, Matrix, Quaternion, noise
 
 argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
 ROOT = argv[0] if argv else os.getcwd()
@@ -471,7 +471,7 @@ def peel(p, T, d, rp, k=0.7):
     return p + e * rp * 1.25
 
 
-def tube(m, pts, radii, sides, col=(1, 1, 1), tile=3.2, cell=None, shade=None, glow=None,
+def tube(m, pts, radii, sides, col=(1, 1, 1), tile=7.0, cell=None, shade=None, glow=None,
          parent=None, flare=1.9, ridges=0, ridge_amp=0.0, cap=False, twist=0.0, ao=True, cap_start=False):
     """Bark tube. cell=None: tiling bark uv; cell=3: inside the atlas bark patch.
     glow: optional f(point, angle, distance along) -> night-glow mask for each vertex.
@@ -485,8 +485,12 @@ def tube(m, pts, radii, sides, col=(1, 1, 1), tile=3.2, cell=None, shade=None, g
     if cell is None:
         # near bark is drawn for hundreds of trees at once: keep it light (the bark normal
         # map carries the fine relief), and never more ridges than the sides can show
-        sides = max(3, round(sides * 0.72))
+        # except thick wood, whose outline is seen: enough sides and rings for lobes and burls
+        big = max(radii)
+        sides = 20 if big > 1.5 else 12 if big > 0.7 else max(3, round(sides * 0.72))
         ridges = min(ridges, max(0, sides // 2 - 1))
+        if big > 0.7 and parent is None:
+            pts, radii = resample(pts, radii, max(len(pts), 18 if big > 1.5 else 10))
     if parent is not None:
         # denser rings where the collar forms, so the swelling is a smooth curve
         thin = radii[0] < 0.5
@@ -525,7 +529,13 @@ def tube(m, pts, radii, sides, col=(1, 1, 1), tile=3.2, cell=None, shade=None, g
             if ridges and ra > 0:
                 ph = a * ridges + acc * twist
                 v = 0.62 * math.sin(ph) + 0.25 * math.sin(ph * 2.3 + acc * 0.9 + 1.7) + 0.13 * math.sin(a * 3 - acc * 0.37)
-            row.append(p + d * (r * (1 + ra * v)))
+            if cell is None and big > 0.3:
+                # real trunks are never round: slow swellings, and lobes that run up from the roots
+                q = p + d * r
+                w = 0.13 * noise.noise(Vector((q.x * 0.42, q.y * 0.2, q.z * 0.42))) + 0.06 * noise.noise(Vector((q.x * 1.1, q.y * 0.55, q.z * 1.1)) + Vector((7, 3, 1)))
+                row.append(p + d * (r * (1 + ra * v + w * 1.5 * (1 - 0.8 * wcol[i]) * clamp(radii[i] / 0.6))))
+            else:
+                row.append(p + d * (r * (1 + ra * v)))
             drow.append(d)
             rrow.append(v if ra > 0 else 0.0)
         grid.append(row); dirs.append(drow); ridge.append(rrow)
@@ -1252,7 +1262,8 @@ def spiral_glow(freq, turns, width=0.92, amp=0.7, fade=None):
     """Glowing veins winding up a trunk: a mask from the vertex's angle and height."""
     def f(q, a, s):
         v = math.sin(a * turns + q.y * freq)
-        g = amp * clamp((v - width) / (1 - width))
+        # fades out above the roots, whose own surface would cut it off in a jagged line
+        g = amp * clamp((v - width) / (1 - width)) * clamp((q.y - 4.5) / 5.0)
         return g * (fade(q) if fade else 1.0)
     return f
 

@@ -5,7 +5,7 @@ import * as THREE from "three";
 import { EffectComposer } from "three/addons/postprocessing/EffectComposer.js";
 import { RenderPass } from "three/addons/postprocessing/RenderPass.js";
 import { buildWorld, worldSDF, GATES, WONDERS, THERMALS, BELL, CHIME_ORDER, CROWN, SPAWN } from "./world.js";
-import { shared, texturesReady, updateIslandShadows } from "./gfx.js";
+import { shared, texturesReady, updateIslandShadows, AIR_AGES } from "./gfx.js";
 import { Sky } from "./sky.js";
 import { buildIslands } from "./islands.js";
 import { Land, generateLandAsync } from "./land.js";
@@ -692,10 +692,23 @@ export class Game {
         if (!flying) {
             shared.uDragonPos.value.set(0, -1e6, 0);
             shared.uBeatAmp.value = 0;
+            this.trail = null;
+            for (const t of shared.uTrail.value) t.set(0, -1e6, 0, 0);
             return;
         }
         shared.uDragonPos.value.copy(v.pos);
         shared.uDragonVel.value.copy(v.vel || v.vdir.clone().multiplyScalar(v.speed));
+        // where the dragon was at each of AIR_AGES seconds ago (gfx.js): the air it has stirred
+        const T = this.trail ??= [], at = this.time;
+        if (T.length && T[0].p.distanceTo(v.pos) > 150) T.length = 0;   // moved in one jump: no air in between
+        T.unshift({ p: v.pos.clone(), t: at, s: v.speed });
+        while (T.length > 2 && at - T[T.length - 2].t > AIR_AGES[AIR_AGES.length - 1]) T.pop();
+        for (let i = 0, k = 0; i < AIR_AGES.length; i++) {
+            while (k < T.length - 1 && at - T[k + 1].t < AIR_AGES[i]) k++;
+            const a = T[k], b = T[Math.min(k + 1, T.length - 1)];
+            const f = a.t > b.t ? THREE.MathUtils.clamp((a.t - (at - AIR_AGES[i])) / (a.t - b.t), 0, 1) : 0;
+            shared.uTrail.value[i].set(a.p.x + (b.p.x - a.p.x) * f, a.p.y + (b.p.y - a.p.y) * f, a.p.z + (b.p.z - a.p.z) * f, a.s + (b.s - a.s) * f);
+        }
         shared.uBeatAge.value += dt;
         if (v.dragon.beat) {
             shared.uBeatPos.value.copy(v.pos).addScaledVector(v.up, -12);

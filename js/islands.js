@@ -2,7 +2,7 @@
 
 import * as THREE from "three";
 import { entitySDF } from "./world.js";
-import { shared, glowMaterial, foliageMaterial, addWind, buildParts, M4, SHADER_END, textures, UV_BARK as BARK, UV_LEAVES as LEAVES, ATLAS_HANGING } from "./gfx.js";
+import { shared, glowMaterial, foliageMaterial, barkMaterial, addWind, buildParts, M4, SHADER_END, textures, UV_BARK as BARK, UV_LEAVES as LEAVES, ATLAS_HANGING } from "./gfx.js";
 import { mulberry32 } from "./noise.js";
 import { addBlossoms, blossomMaterial } from "./blossoms.js";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
@@ -52,12 +52,44 @@ async function loadTreeModels() {
     }
 }
 
-// The near trees' leaves: each branch card (a twig picture full of leaves) becomes two
-// smaller ones, one on the old stem and one further out along the twig and turned aside,
-// so the crown keeps its fullness and outline with leaves about two thirds the size.
-// Every card also learns its stem (aStem) and a phase of its own (aPhase), so the wind
-// shader can swing each card on its stem independently. The hanging filament curtains
-// (atlas cell 2) are left out: their fine strands shimmered into pixel noise.
+// The near trees' leaves. The Blender kit marks where each leafy branch end is with one flat
+// card; here each becomes a real little branch: a bare twig with sprigs set around it, each a
+// golden-angle turn on from the last and facing its own way, so leaves point in all directions.
+// Every sprig knows its stem (aStem) and has a rhythm of its own (aPhase) for the wind shader.
+// The hanging filament curtains (atlas cell 2) are left out: their fine strands shimmered.
+const SPRIGS = 6;
+const _camPos = new THREE.Vector3();
+// Levels of detail kept in one shape: the lists of triangles lie one after another, and
+// Vegetation._instanced picks the stretch to draw by distance.
+function setLods(g, lists) {
+    g.setIndex(lists.flat());
+    let at = 0;
+    g.userData.lods = lists.map((l) => { const r = [at, l.length]; at += l.length; return r; });
+    g.setDrawRange(0, lists[0].length);
+}
+function smoothNoise(x, y, z) {
+    const X = Math.floor(x), Y = Math.floor(y), Z = Math.floor(z), e = (t) => t * t * (3 - 2 * t), u = e(x - X), v = e(y - Y), w = e(z - Z);
+    const h = (i, j, k) => { const s = Math.sin((X + i) * 127.1 + (Y + j) * 311.7 + (Z + k) * 74.7) * 43758.5453; return s - Math.floor(s); };
+    const m = (a, b, t) => a + (b - a) * t;
+    return m(m(m(h(0, 0, 0), h(1, 0, 0), u), m(h(0, 1, 0), h(1, 1, 0), u), v), m(m(h(0, 0, 1), h(1, 0, 1), u), m(h(0, 1, 1), h(1, 1, 1), u), v), w);
+}
+// the wood seen from very far: without its hair-thin twigs
+function barkLods(g) {
+    const P = g.attributes.position, I = Array.from(g.index.array), thick = [], a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3();
+    for (let i = 0; i < I.length; i += 3) {
+        a.fromBufferAttribute(P, I[i]); b.fromBufferAttribute(P, I[i + 1]); c.fromBufferAttribute(P, I[i + 2]);
+        if (Math.min(a.distanceTo(b), b.distanceTo(c), c.distanceTo(a)) > 0.7) thick.push(I[i], I[i + 1], I[i + 2]);
+    }
+    setLods(g, [I, I, thick]);
+    // slow changes of colour and bark pattern along the wood (barkMaterial)
+    const slow = new Float32Array(P.count * 2);
+    for (let i = 0; i < P.count; i++) {
+        a.fromBufferAttribute(P, i);
+        slow[i * 2] = smoothNoise(a.x * 0.16, a.y * 0.16, a.z * 0.16);
+        slow[i * 2 + 1] = smoothNoise(a.x * 0.035 + 3, a.y * 0.035 + 3, a.z * 0.035 + 3);
+    }
+    g.setAttribute("aSlow", new THREE.BufferAttribute(slow, 2));
+}
 function leafCards(geo, seed) {
     const rand = mulberry32(seed);
     const P = geo.attributes.position, U = geo.attributes.uv, N = geo.attributes.normal, n = P.count;
@@ -73,50 +105,69 @@ function leafCards(geo, seed) {
     const names = Object.keys(geo.attributes);
     const out = Object.fromEntries(names.map((k) => [k, []]));
     const stem = [], phase = [], idx = [];
-    const p = new THREE.Vector3(), q = new THREE.Vector3(), s = new THREE.Vector3(), d = new THREE.Vector3(), c = new THREE.Vector3();
-    const rot = new THREE.Quaternion(), Y = new THREE.Vector3(0, 1, 0);
-    // copy a card with its vertices moved about the stem: scaled by sc, turned by rq, stem moved to ns
-    const emit = (card, st, sc, rq, ns) => {
-        const base = out.position.length / 3, map = new Map(), ph = rand();
-        card.v.forEach((i, j) => {
-            map.set(i, base + j);
-            for (const k of names) {
-                const A = geo.attributes[k];
-                if (k === "position") {
-                    p.fromBufferAttribute(A, i).sub(st).multiplyScalar(sc).applyQuaternion(rq).add(ns);
-                    out[k].push(p.x, p.y, p.z);
-                } else if (k === "normal") {
-                    p.fromBufferAttribute(A, i).applyQuaternion(rq);
-                    out[k].push(p.x, p.y, p.z);
-                } else for (let e = 0; e < A.itemSize; e++) out[k].push(A.getComponent(i, e));
-            }
-            stem.push(ns.x, ns.y, ns.z);
-            phase.push(ph);
-        });
-        for (const i of card.t) idx.push(map.get(i));
+    const V3 = () => new THREE.Vector3();
+    const p = V3(), s = V3(), d = V3(), c = V3(), n0 = V3(), a = V3(), b = V3(), h = V3(), f = V3(), x = V3(), at = V3(), nn = V3(), p0 = V3();
+    const col = [0, 0, 0], C = geo.attributes.color, G = geo.attributes.glow;
+    // one picture: stem at o, reaching along up, facing face; cell (cx, row) of tex/sprigs.png,
+    // the part between u0 and u1 of it
+    const far = [], dist = [];
+    const put = (o, up, face, size, cx, row, u0, u1, tint, glow, soft, to = idx) => {
+        x.crossVectors(up, face).normalize();
+        nn.copy(face).multiplyScalar(1 - soft).addScaledVector(n0, soft).normalize();
+        const base = out.position.length / 3, ph = rand();
+        for (const [u, v] of [[u0, 0], [u1, 0], [u1, 1], [u0, 1]]) {
+            p.copy(o).addScaledVector(x, (u - 0.5) * size).addScaledVector(up, v * size);
+            out.position.push(p.x, p.y, p.z);
+            out.normal.push(nn.x, nn.y, nn.z);
+            out.uv.push((cx + u) / 4, (row + 0.996 - v * 0.99) / 2);
+            for (let e = 0; e < C.itemSize; e++) out.color.push(e < 3 ? tint[e] : 1);
+            out.glow.push(glow);
+            stem.push(o.x, o.y, o.z);
+            phase.push(to === idx ? ph : ph + 1);   // (+1 marks the far sprigs, see blossoms.js)
+        }
+        to.push(base, base + 1, base + 2, base, base + 2, base + 3);
     };
-    const none = new THREE.Quaternion();
     for (const card of cards.values()) {
-        // the stem: the edge of the card nearest the middle of the atlas (the bottom of a
-        // twig cell, the top of a hanging curtain)
-        let best = 1, vs = 0;
-        for (const i of card.v) { best = Math.min(best, Math.abs(U.getY(i) - 0.5)); vs += U.getY(i); }
-        s.set(0, 0, 0); c.set(0, 0, 0);
-        let ns = 0;
+        // the stem: the edge of the card nearest the middle of the atlas (the bottom of a twig cell)
+        let best = 1, vs = 0, us = 0, glow = 0, ns = 0;
+        for (const i of card.v) { best = Math.min(best, Math.abs(U.getY(i) - 0.5)); vs += U.getY(i); us += U.getX(i); glow += G.getX(i); }
+        const k = card.v.length;
+        if (vs / k > 0.5) continue;   // a filament curtain
+        s.set(0, 0, 0); c.set(0, 0, 0); n0.set(0, 0, 0); col.fill(0);
         for (const i of card.v) {
             c.add(p.fromBufferAttribute(P, i));
             if (Math.abs(U.getY(i) - 0.5) < best + 0.004) { s.add(p); ns++; }
+            n0.add(p.fromBufferAttribute(N, i));
+            for (let e = 0; e < 3; e++) col[e] += C.getComponent(i, e) / k;
         }
-        s.multiplyScalar(1 / ns);
-        c.multiplyScalar(1 / card.v.length);
-        if (vs / card.v.length > 0.5) continue;   // a filament curtain: dropped
+        s.multiplyScalar(1 / ns); c.multiplyScalar(1 / k); n0.normalize();
         d.copy(c).sub(s);
-        const L = d.length() * 2;
-        emit(card, s, 0.6 + rand() * 0.12, none, s);
-        // the second card: further out along the twig, turned aside about the vertical
-        rot.setFromAxisAngle(Y, (rand() < 0.5 ? -1 : 1) * (0.5 + rand() * 0.8));
-        q.copy(s).addScaledVector(d.normalize(), L * (0.3 + rand() * 0.15));
-        emit(card, s, 0.58 + rand() * 0.12, rot, q.clone());
+        const L = d.length() * 2, narrow = us / k > 0.5;
+        d.normalize();
+        a.set(rand() - 0.5, rand() - 0.5, rand() - 0.5).cross(d).normalize(); b.crossVectors(d, a);
+        put(s, d, f.copy(a), L * 0.92, 3, 1, 0.37, 0.63, [0.95, 0.72, 0.52], 0, 0.3);
+        const turn0 = rand() * 6.28;
+        for (let i = 0; i < SPRIGS; i++) {
+            const t = 0.2 + 0.72 * (i / (SPRIGS - 1)), last = i === SPRIGS - 1, ang = turn0 + i * 2.4 + (rand() - 0.5) * 0.7;
+            at.copy(s).addScaledVector(d, L * t);
+            h.copy(a).multiplyScalar(Math.cos(ang)).addScaledVector(b, Math.sin(ang));   // out from the twig
+            h.multiplyScalar(last ? 0.25 : 1.05 - 0.5 * t).addScaledVector(d, 0.35 + 0.5 * t);
+            h.y += narrow ? -0.4 : 0.22;
+            h.normalize();
+            // broadly facing out of the crown, but each its own way
+            f.set(rand() - 0.5, rand() - 0.5, rand() - 0.5).multiplyScalar(1.9).add(n0);
+            f.addScaledVector(h, -f.dot(h));
+            if (f.lengthSq() < 0.02) f.crossVectors(h, a);
+            f.normalize();
+            // older leaves near the wood are darker, fresh tips lighter and a little yellower
+            const br = (0.78 + 0.3 * t) * (0.86 + rand() * 0.28), w = (rand() - 0.4) * 0.14 + 0.05 * t;
+            const size = L * (narrow ? 0.5 : 0.47) * (0.85 + rand() * 0.35), cell = Math.floor(rand() * (narrow ? 3 : 4)), tint = [col[0] * br * (1 + w), col[1] * br, col[2] * br * (1 - w)];
+            put(at, h, f, size, cell, narrow ? 1 : 0, 0.12, 0.88, tint, glow / k, 0.55);
+            // seen from far off: every other sprig, in the same place but larger
+            if (i % 2) put(at, h, f, size * 1.36, cell, narrow ? 1 : 0, 0.12, 0.88, tint, glow / k, 0.55, far);
+            // and from very far: one big sprig for the whole branch
+            if (i === 2) put(p0.copy(s).addScaledVector(d, L * 0.08), d, f.copy(n0).addScaledVector(d, -n0.dot(d)).normalize(), L * 0.98, cell, narrow ? 1 : 0, 0.08, 0.92, tint, glow / k, 0.55, dist);
+        }
     }
     const g = new THREE.BufferGeometry();
     for (const k of names) {
@@ -125,7 +176,7 @@ function leafCards(geo, seed) {
     }
     g.setAttribute("aStem", new THREE.Float32BufferAttribute(stem, 3));
     g.setAttribute("aPhase", new THREE.Float32BufferAttribute(phase, 1));
-    g.setIndex(idx);
+    setLods(g, [idx, far, dist]);
     g.computeBoundingSphere();
     return g;
 }
@@ -469,14 +520,13 @@ class Vegetation {
             this.leafMat.userData.windHeight = 100;
             // the near trees: smaller leaf cards that each move on their own stem
             let ls = 7;
-            for (const sp of ["canopy", "spire"]) for (const v of kit[sp]) { v.leaves = leafCards(v.leaves, 131 * ls++); dropCurtains(v.lo); }
-            this.leafHiMat = foliageMaterial(null, textures().alien, false, 1, true);
+            for (const sp of ["canopy", "spire"]) for (const v of kit[sp]) { v.leaves = leafCards(v.leaves, 131 * ls++); barkLods(v.bark); dropCurtains(v.lo); }
+            this.leafHiMat = foliageMaterial(null, textures().sprigs, false, 1, true, true);
             this.leafHiMat.userData.windHeight = 100;
-            this.leafHiMat.userData.cards = true;
-            // bark: the photo plus a normal map made from it (tools/make_bark_normal.py), so the
-            // plates and furrows catch the light
-            const bm = glowMaterial({ roughness: 0.9, map: textures().bark, normalMap: textures().barkN, normalScale: new THREE.Vector2(1.4, 1.4) });
+            this.leafHiMat.userData.cards = this.leafHiMat.userData.limbs = true;
+            const bm = barkMaterial();
             bm.userData.windHeight = 100;
+            bm.userData.limbs = true;
             this.barkMat = addWind(bm, 1, false);
             // flowers that burst open on the near trees as the dragon passes (blossoms.js)
             addBlossoms(kit);
@@ -497,6 +547,13 @@ class Vegetation {
         list.forEach((m, k) => im.setMatrixAt(k, m));
         if (colors) colors.forEach((c, k) => im.setColorAt(k, c));
         im.computeBoundingSphere();
+        const lods = geo.userData.lods;
+        // patches further off are drawn with fewer, larger sprigs and plainer wood
+        if (lods) im.onBeforeRender = (r, s, cam) => {
+            const b = im.boundingSphere, away = _camPos.setFromMatrixPosition(cam.matrixWorld).distanceTo(b.center) - b.radius * 0.5;
+            const k = this.hiTrees > 300 ? 1 : 0.65;
+            geo.setDrawRange(...lods[away > 480 * k ? 2 : away > 160 * k ? 1 : 0]);
+        };
         this.scene.add(im);
         return im;
     }
@@ -693,7 +750,9 @@ function groundMaterial(range) {
                 // flattened and flicked about by the dragon's air (skim low for a trail)
                 {
                     float ag;
-                    vec3 pw = dragonWake(gp + vec3(0.0, 2.0, 0.0), ag);
+                    float since;
+                    vec3 pw = dragonAir(gp + vec3(0.0, 2.0, 0.0), since, ag);
+                    pw = pw * springy(since, 5.0, 1.6) * 5.0 + vec3(sin(uTime * 11.0 + gp.x), -1.0, cos(uTime * 9.0 + gp.z)) * ag * 0.8;
                     mat3 gm = mat3(modelMatrix * instanceMatrix);
                     transformed += transpose(gm) * pw / max(dot(gm[0], gm[0]), 1e-4) * clamp(position.y, 0.0, 1.0) * 0.55;
                 }
@@ -702,7 +761,7 @@ function groundMaterial(range) {
             #include <project_vertex>`);
     };
     const key = m.customProgramCacheKey;
-    m.customProgramCacheKey = () => key() + "ground3";
+    m.customProgramCacheKey = () => key() + "ground4";
     return m;
 }
 

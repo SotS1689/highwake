@@ -19,6 +19,7 @@ export const shared = {
     // the dragon's air, for plants: where it is, how fast it moves, and the last downstroke
     uDragonPos: { value: new THREE.Vector3(0, -1e6, 0) },
     uDragonVel: { value: new THREE.Vector3() },
+    uTrail: { value: Array.from({ length: 6 }, () => new THREE.Vector4(0, -1e6, 0, 0)) },
     uBeatPos: { value: new THREE.Vector3(0, -1e6, 0) },
     uBeatAge: { value: 99 },
     uBeatAmp: { value: 0 },
@@ -29,44 +30,45 @@ export const shared = {
     uRockFine: { value: 1 },     // 1: the finest grain in the rock's surface too (high and ultra)
 };
 
-// Push (in metres, world space) that the dragon's air gives a plant at world point wp:
-// its wake shoves plants aside and drags them along behind it, lingering a moment after
-// it passes; each downstroke rolls a ring of air outward from beneath the wings.
-// agit (0..2) says how stirred up the air is there, for leaf flutter.
+// The dragon's air. The game remembers where the dragon has been for the last few seconds
+// (uTrail: positions at AIR_AGES seconds ago, with the speed it had there). A plant finds
+// the nearest point of that path and how long ago the dragon was there; the pressure wave
+// then needs time to cross the gap, so nothing stirs before the air arrives, near plants
+// move before far ones, and the disturbance stays where it was made instead of travelling
+// along with the dragon like a lens.
+// Returns the direction of the shove times its strength (0..1.6, no time in it); since is
+// the time after the air's arrival (negative: not yet), agit how hard leaves thrash now.
+export const AIR_AGES = [0, 0.35, 0.85, 1.6, 2.6, 4.0];
 export const DRAGON_WAKE_GLSL = `
-    uniform vec3 uDragonPos, uDragonVel, uBeatPos; uniform float uBeatAge, uBeatAmp;
-    vec3 dragonWake(vec3 wp, out float agit){
-        agit = 0.0;
-        vec3 to = wp - uDragonPos;
-        float d = length(to);
-        if (d > 560.0) return vec3(0.0);
-        float sp = length(uDragonVel);
-        vec3 vd = sp > 1.0 ? uDragonVel / sp : vec3(0.0, 0.0, 1.0);
-        float along = dot(to, vd);
-        vec3 perp = to - vd * along;
-        float pl = length(perp);
-        vec3 away = pl > 0.5 ? perp / pl : vec3(0.0, -1.0, 0.0);
-        float spK = clamp(sp / 80.0, 0.0, 1.8);
-        // the wake: a broad channel of air dragged along behind the dragon
-        float behind = along < 0.0 ? exp(along / 200.0) : 0.0;
-        float wake = exp(-pl * pl / 16900.0) * behind * spK;
-        // the bow wave: air shoved out ahead of the dragon, so plants in front of it lean
-        // away before it arrives (the part the player sees, flying forward)
-        float ahead = along >= 0.0 ? exp(-along / 150.0) * (1.0 - exp(-along / 18.0) * 0.5) : 0.0;
-        float bow = exp(-pl * pl / 22500.0) * ahead * spK;
-        vec3 push = (away * 0.9 + vd * 0.5 - vec3(0.0, 0.3, 0.0)) * wake * 18.0
-                  + (away * 1.0 + vd * 0.35) * bow * 14.0;
-        vec3 tb = wp - uBeatPos;
-        float db = length(tb.xz);
-        float ringR = 20.0 + uBeatAge * 120.0;
-        float ring = exp(-pow((db - ringR) / 34.0, 2.0)) * exp(-uBeatAge * 1.1) * uBeatAmp
-            * exp(-abs(uBeatPos.y - wp.y) / 220.0);
-        push += vec3(tb.x, 0.0, tb.z) / max(db, 1.0) * ring * 15.0 - vec3(0.0, ring * 5.0, 0.0);
-        agit = clamp(wake + bow * 1.2 + ring * 1.8, 0.0, 2.5);
-        // buffeting: the air comes in gusts, not one steady shove
-        float buf = 1.0 + 0.45 * sin(uTime * 7.0 + d * 0.11) * min(agit, 1.0) + 0.25 * sin(uTime * 13.0 + d * 0.23);
-        return push * buf;
-    }`;
+    uniform vec4 uTrail[6];
+    uniform vec3 uDragonPos, uBeatPos; uniform float uBeatAge, uBeatAmp;
+    vec3 dragonAir(vec3 wp, out float since, out float agit){
+        since = -1.0; agit = 0.0;
+        // nothing to work out beyond the reach of the path flown in the last few seconds
+        vec3 half1 = (uTrail[5].xyz - uTrail[0].xyz) * 0.5, off0 = wp - uTrail[0].xyz - half1;
+        float reach = length(half1) + 170.0;
+        if (dot(off0, off0) > reach * reach) return vec3(0.0);
+        float best = 1e12, age = 0.0, sp = 0.0; vec3 to = vec3(0.0), fwd = vec3(0.0);
+        ${AIR_AGES.slice(1).map((a, i) => `{
+            vec3 a = uTrail[${i}].xyz, ab = uTrail[${i + 1}].xyz - a;
+            float f = clamp(dot(wp - a, ab) / max(dot(ab, ab), 1e-3), 0.0, 1.0);
+            vec3 q = wp - a - ab * f; float d2 = dot(q, q);
+            if (d2 < best) { best = d2; to = q; fwd = -ab; age = mix(${AIR_AGES[i].toFixed(2)}, ${a.toFixed(2)}, f); sp = mix(uTrail[${i}].w, uTrail[${i + 1}].w, f); }
+        }`).join(" ")}
+        float d = sqrt(best);
+        float str = clamp(sp / 80.0, 0.0, 1.6) * exp(-best / 5200.0);
+        since = age - d / 95.0;
+        float on = max(since, 0.0);
+        agit = str * smoothstep(0.0, 0.18, on) * exp(-on * 1.15);
+        // the downstroke's puff: a soft ring rolling out below the wings, felt by leaves and grass only
+        vec3 tb = wp - uBeatPos; float db = length(tb.xz);
+        float ring = (db - 14.0 - uBeatAge * 55.0) / 20.0;
+        agit += exp(-ring * ring - uBeatAge * 1.6 - abs(tb.y) / 55.0) * uBeatAmp * 0.45;
+        vec3 dir = to / max(d, 1.0) + fwd / max(length(fwd), 1e-3) * 0.7;
+        return dir * str;
+    }
+    // how far a springy thing has moved, since seconds after the shove: out, back past rest, and still
+    float springy(float since, float freq, float damp){ float t = max(since, 0.0); return sin(t * freq) * exp(-t * damp); }`;
 
 // Islands block the sun as soft discs at their middle height; the shadow's edge softens
 // with distance from the island (the sun isn't a point). Cheap enough to run per pixel.
@@ -225,11 +227,12 @@ export function textures() {
     };
     TEX = {
         cliff: get("cliff_c.jpg"), cliffN: get("cliff_n.jpg", false), rock: get("rock_c.jpg"), broken: get("broken.jpg", false),
-        grass: get("grass_c.jpg"), grassN: get("grass_n.jpg", false), tree: get("tree_atlas.png"), bark: get("bark_c.jpg"), barkN: get("bark_n.jpg", false),
+        grass: get("grass_c.jpg"), grassN: get("grass_n.jpg", false), tree: get("tree_atlas.png"), bark: get("bark_c.jpg"),
         leaves: get("leaves.png"), undergrowth: get("undergrowth.png"), alien: get("alien.png"),
+        sprigs: get("sprigs.png", false), bark2: get("bark2.jpg", false),
     };
     // the leaves atlases are addressed with glTF uvs (no flip), cells must not bleed into each other
-    for (const t of [TEX.leaves, TEX.undergrowth, TEX.alien]) { t.flipY = false; t.wrapS = t.wrapT = THREE.ClampToEdgeWrapping; }
+    for (const t of [TEX.leaves, TEX.undergrowth, TEX.alien, TEX.sprigs]) { t.flipY = false; t.wrapS = t.wrapT = THREE.ClampToEdgeWrapping; }
     TEX.tree.wrapS = TEX.tree.wrapT = THREE.ClampToEdgeWrapping;
     return TEX;
 }
@@ -415,6 +418,51 @@ export function glowMaterial(opts = {}, glowColor = null, veins = false, detail 
     return m;
 }
 
+// Bark of the near trees: ridges and cracks from tex/bark2.jpg (tools/make_bark.py: slope in red
+// and green, height in blue), read at two places and mixed by a slow noise so no patch is seen
+// twice, then coloured by place: dark cracks, grey-brown to russet plates, pale lichen, and moss
+// on what faces up and near the ground.
+export function barkMaterial() {
+    const m = glowMaterial({ roughness: 0.93, normalMap: textures().bark2 });
+    const base = m.onBeforeCompile;
+    m.onBeforeCompile = (sh, r) => {
+        base(sh, r);
+        sh.vertexShader = sh.vertexShader
+            .replace("#include <common>", "#include <common>\nvarying vec4 vBark; varying vec3 vSlow; attribute vec2 aSlow;")
+            .replace("#include <begin_vertex>", `#include <begin_vertex>
+                #ifdef USE_INSTANCING
+                vBark = vec4((modelMatrix * instanceMatrix * vec4(position, 1.0)).xyz, position.y);
+                vSlow.z = normalize(mat3(modelMatrix * instanceMatrix) * objectNormal).y;
+                #else
+                vBark = vec4((modelMatrix * vec4(position, 1.0)).xyz, position.y); vSlow.z = objectNormal.y;
+                #endif
+                vSlow.xy = aSlow;`);
+        sh.fragmentShader = sh.fragmentShader
+            .replace("#include <common>", "#include <common>\nvarying vec4 vBark; varying vec3 vSlow;" + VEIN_GLSL)
+            .replace("#include <color_fragment>", `#include <color_fragment>
+                float bn = vSlow.x, big = vSlow.y, bn2 = vn3(vBark.xyz * 0.45 + 9.0);
+                float bmix = smoothstep(0.38, 0.62, bn + (bn2 - 0.5) * 0.35);
+                vec3 bk = mix(texture2D(normalMap, vNormalMapUv), texture2D(normalMap, vNormalMapUv + vec2(0.37, 0.61)), bmix).xyz;
+                float bh = bk.z;
+                vec3 plate = mix(vec3(0.27, 0.185, 0.125), vec3(0.29, 0.235, 0.18), smoothstep(0.3, 0.75, big));
+                plate = mix(plate, vec3(0.30, 0.165, 0.09), smoothstep(0.55, 0.8, bn2) * 0.45);
+                vec3 bc = mix(vec3(0.085, 0.058, 0.042), plate, smoothstep(0.0, 0.85, bh)) * (0.82 + 0.36 * bh);
+                float lich = smoothstep(0.62, 0.76, (1.0 - bn2) * 0.6 + big * 0.5) * smoothstep(0.45, 0.7, bh);
+                bc = mix(bc, vec3(0.33, 0.36, 0.26), lich * 0.45);
+                float moss = smoothstep(0.52, 0.8, bn * 0.55 + max(vSlow.z, 0.0) * 0.55 + 0.4 * exp(-max(vBark.w, 0.0) / 9.0) + (bn2 - 0.5) * 0.3);
+                bc = mix(bc, mix(vec3(0.05, 0.085, 0.02), vec3(0.15, 0.22, 0.055), bh), moss * 0.85);
+                diffuseColor.rgb *= bc * 1.15;`)
+            // the night glow shines out of the cracks
+            .replace("uGlowColor * vGlow *", "uGlowColor * vGlow * (0.12 + 1.9 * (1.0 - smoothstep(0.15, 0.7, bh))) *")
+            .replace("#include <normal_fragment_maps>", `{
+                vec2 bs = (bk.xy * 2.0 - 1.0) * 0.85 * (1.0 - moss * 0.45);
+                normal = normalize(tbn * vec3(bs, 1.0));
+            }`);
+    };
+    m.customProgramCacheKey = () => "bark3";
+    return m;
+}
+
 // Leaf-clump cards from the tree atlas; normals keep pointing outward on both faces
 // Wind for instanced plants: the further a vertex is from the base (up a trunk, or down
 // a hanging vine), the more it sways; leaf cards also flutter. Gusts roll across the
@@ -423,7 +471,7 @@ export function addWind(m, strength = 1, flutter = true) {
     const base = m.onBeforeCompile;
     m.onBeforeCompile = (sh, r) => {
         base?.call(m, sh, r);
-        for (const u of ["uTime", "uDragonPos", "uDragonVel", "uBeatPos", "uBeatAge", "uBeatAmp"]) sh.uniforms[u] = shared[u];
+        for (const u of ["uTime", "uDragonPos", "uTrail", "uBeatPos", "uBeatAge", "uBeatAmp"]) sh.uniforms[u] = shared[u];
         sh.vertexShader = sh.vertexShader
             .replace("#include <common>", "#include <common>\nuniform float uTime;" + DRAGON_WAKE_GLSL
                 + (m.userData.cards ? "\nattribute vec3 aStem; attribute float aPhase;" : ""))
@@ -440,43 +488,48 @@ export function addWind(m, strength = 1, flutter = true) {
                 // a light breeze: slow sway in rolling gusts, with a quicker shiver on top
                 float gust = 0.6 + 0.4 * sin(uTime * 0.37 + ip.x * 0.0021 + ip.z * 0.0017);
                 float sway = sin(uTime * 1.25 + ip.x * 0.013 + ip.z * 0.011) * gust;
-                // the dragon's air, read on the plant's own axis at this vertex's height and
-                // turned into the plant's own space: the whole plant leans away from it as one.
-                // (Read at each vertex, the leaves on either side of the dragon's path slid
-                // apart and the crown swelled like a lens instead of being pushed.)
-                float agit;
-                vec3 pw = dragonWake(vec3(ip.x, wpv.y, ip.z), agit);
-                vec3 pl = transpose(om) * pw / max(dot(om[0], om[0]), 1e-4);
-                ${m.userData.cards ? `{
-                    // each leaf card swings on its own stem, in its own rhythm, and is blown
-                    // back on it, away from the dragon, when the dragon's air reaches it
-                    // (read at the card's own stem, so on a vast crown only the cards the
-                    // dragon actually passes are stirred)
-                    #ifdef USE_INSTANCING
-                    vec3 sw = (modelMatrix * instanceMatrix * vec4(aStem, 1.0)).xyz;
-                    #else
-                    vec3 sw = (modelMatrix * vec4(aStem, 1.0)).xyz;
-                    #endif
-                    float agc;
-                    vec3 plc = transpose(om) * dragonWake(sw, agc) / max(dot(om[0], om[0]), 1e-4);
+                float s2 = max(dot(om[0], om[0]), 1e-4);
+                // the dragon's air on the trunk, read once at the plant's own axis: wood is stiff,
+                // so even a tall tree only leans a little, springs back past upright and settles
+                float since, agit;
+                vec3 shove = transpose(om) * dragonAir(vec3(ip.x, wpv.y, ip.z), since, agit) / s2;
+                vec3 lean = shove * springy(since, ${m.userData.limbs ? "2.3, 0.8) * 1.5" : "3.0, 0.9) * 5.0"} * k;
+                vec3 grip = ${m.userData.cards ? "aStem" : "transformed"};   // where this bit holds on to the wood
+                ${m.userData.cards ? `
+                #ifdef USE_INSTANCING
+                vec3 sw = (modelMatrix * instanceMatrix * vec4(aStem, 1.0)).xyz;
+                #else
+                vec3 sw = (modelMatrix * vec4(aStem, 1.0)).xyz;
+                #endif
+                vec3 blow = transpose(om) * dragonAir(sw, since, agit) / s2;
+                {
+                    // each sprig swings on its own stem in its own rhythm: a lazy nod and a quick
+                    // shiver in the breeze, a real thrashing when the dragon's air comes through
                     vec3 off = transformed - aStem;
-                    float ph = aPhase * 6.2832;
-                    float ag = agc * (0.55 + 0.9 * aPhase);
-                    // the breeze's own swing and shiver, then the dragon's air: a stronger flutter
-                    // at a steady rhythm of its own (only its strength follows the air; letting
-                    // the air speed up the rhythm made the phase race as the dragon passed)
-                    float a1 = sin(uTime * (2.1 + aPhase * 1.8) + ph) * (0.05 + 0.05 * gust + ag * 0.1)
-                             + sin(uTime * (5.3 + aPhase * 2.9) + ph * 2.3) * 0.015
-                             + sin(uTime * (3.4 + aPhase * 1.6) + ph * 1.7) * ag * 0.13;
+                    float ph = aPhase * 6.2832, ag = agit * (0.6 + 0.8 * aPhase);
+                    float a1 = sin(uTime * (1.7 + aPhase * 1.4) + ph) * (0.05 + 0.06 * gust)
+                             + sin(uTime * (5.3 + aPhase * 2.9) + ph * 2.3) * 0.02 * gust
+                             + sin(uTime * (9.0 + aPhase * 5.0) + ph * 1.7) * ag * 0.32;
                     vec3 ax = normalize(vec3(cos(ph * 3.0), 0.35 * sin(ph * 5.0), sin(ph * 3.0)));
                     off = off * cos(a1) + cross(ax, off) * sin(a1) + ax * dot(ax, off) * (1.0 - cos(a1));
-                    float L = length(off), pm = length(plc);
-                    if (L > 1e-3 && pm > 1e-3) off = normalize(off + plc / pm * L * min(ag, 1.3) * 0.55) * L;
-                    transformed = aStem + off;
+                    float L = length(off), bl = length(blow);
+                    if (L > 1e-3 && bl > 1e-3) off = normalize(off + blow / bl * L * min(ag, 1.2) * 0.7) * L;
+                    // sprigs right in front of the camera draw in, so a crown never blocks the view
+                    transformed = aStem + off * smoothstep(5.0, 26.0, distance(sw, cameraPosition));
+                }` : m.userData.limbs ? `
+                vec3 blow = transpose(om) * dragonAir(wpv, since, agit) / s2;` : ""}
+                ${m.userData.limbs ? `{
+                    // limbs: the further out from the trunk, the thinner and springier the wood.
+                    // Bark and the sprigs it carries move by the same rule, so they stay together.
+                    float limb = smoothstep(7.0, 32.0, length(grip.xz)); limb *= limb;
+                    float bob = sin(uTime * 1.35 + dot(grip, vec3(0.10, 0.05, 0.12)) + ip.x * 0.02) * gust;
+                    transformed.y += bob * limb * 0.55;
+                    transformed.x += cos(uTime * 1.1 + dot(grip, vec3(0.07, 0.04, 0.09))) * gust * limb * 0.3;
+                    transformed += blow * springy(since, 4.4, 1.3) * limb * 3.2;
                 }` : ""}
                 transformed.x += sway * k * 0.8 + sin(uTime * 2.9 + ip.z * 0.03) * k * 0.12;
                 transformed.z += cos(uTime * 1.05 + ip.z * 0.012) * gust * k * 0.45;
-                transformed += pl * k;
+                transformed += lean;
                 // leaves (the right half of the tree atlas) flutter on top of the sway
                 #if ${m.userData.cards ? 1 : 0}
                 float leaf = 0.0;   // leaf cards already move on their stems
@@ -493,7 +546,7 @@ export function addWind(m, strength = 1, flutter = true) {
             #include <project_vertex>`);
     };
     const key = m.customProgramCacheKey?.bind(m);
-    m.customProgramCacheKey = () => (key ? key() : "") + "wind3" + strength + flutter + (m.userData.windHeight || 50) + (m.userData.cards ? "cards" : "");
+    m.customProgramCacheKey = () => (key ? key() : "") + "wind5" + strength + flutter + (m.userData.windHeight || 50) + (m.userData.cards ? "cards" : "") + (m.userData.limbs ? "limbs" : "");
     return m;
 }
 
@@ -504,8 +557,10 @@ export function addWind(m, strength = 1, flutter = true) {
 // hue (the Worldtree's pale silver-jade leaves, from the same green atlas)
 // selfGlow: at night the leaves glow in their own colour (the otherworldly kit's filaments
 // and beads), with only a touch of the world's glow colour
-export function foliageMaterial(glowColor = null, map = null, recolor = false, wind = 1, selfGlow = false) {
-    const m = glowMaterial({ roughness: 0.85, map: map || textures().tree, alphaTest: 0.5, side: THREE.DoubleSide, alphaToCoverage: !!map }, glowColor);
+// packed: the sprig sheet (tools/blender/build_sprigs.py), which holds light and shade and the
+// way each leaf faces instead of colours, so every leaf catches the light in its own way
+export function foliageMaterial(glowColor = null, map = null, recolor = false, wind = 1, selfGlow = false, packed = false) {
+    const m = glowMaterial({ roughness: packed ? 0.62 : 0.85, map: map || textures().tree, alphaTest: 0.5, side: THREE.DoubleSide, alphaToCoverage: !!map }, glowColor);
     const base = m.onBeforeCompile;
     m.onBeforeCompile = (sh, r) => {
         base(sh, r);
@@ -532,7 +587,17 @@ export function foliageMaterial(glowColor = null, map = null, recolor = false, w
                 vec3 tint = diffuseColor.rgb * mix(vec3(1.0), diffuseColor.rgb * 1.7 + vec3(0.14, 0.1, 0.0), 0.6);
                 totalEmissiveRadiance += tint * uSunColor * (fwd * 2.0 + back * 0.5) * day;
             }`);
-        sh.fragmentShader = sh.fragmentShader.replace("#include <normal_fragment_begin>", THREE.ShaderChunk.normal_fragment_begin.replace(/normal \*= faceDirection;/g, ""));
+        sh.fragmentShader = sh.fragmentShader.replace("#include <normal_fragment_begin>", THREE.ShaderChunk.normal_fragment_begin.replace(/normal \*= faceDirection;/g, "")
+            + (packed ? `{
+                // turn the soft crown normal by each leaf's own facing, in the sprig's plane
+                vec2 lf = texelLeaf.gb * 2.0 - 1.0;
+                vec3 px = dFdx(-vViewPosition), py = dFdy(-vViewPosition); vec2 ux = dFdx(vMapUv), uy = dFdy(vMapUv);
+                vec3 Tu = px * uy.y - py * ux.y, Bv = px * uy.x - py * ux.x;
+                float sg = sign(ux.x * uy.y - ux.y * uy.x);
+                Tu *= sg / max(length(Tu), 1e-6); Bv *= sg / max(length(Bv), 1e-6);
+                float nearLeaf = 1.0 - smoothstep(250.0, 700.0, length(vViewPosition));
+                normal = normalize(normal + (Tu * lf.x + Bv * lf.y) * 1.15 * nearLeaf);
+            }` : ""));
         // Painted depth: a crown is lightest on top and darkest underneath and inside (the
         // leaf normals point out from the middle of the crown, so their tilt says where on
         // the crown a leaf sits). No shadows are cast inside a tree, so this gradient is
@@ -555,7 +620,9 @@ export function foliageMaterial(glowColor = null, map = null, recolor = false, w
         sh.uniforms.uLodBias = shared.uLodBias;
         if (map) sh.fragmentShader = sh.fragmentShader.replace("#include <common>", "#include <common>\nuniform float uLodBias;").replace("#include <map_fragment>",
             "float uvBias = mix(uLodBias, 1.3, smoothstep(700.0, 2600.0, length(vViewPosition)));\n"
-            + THREE.ShaderChunk.map_fragment.replace("texture2D( map, vMapUv )", "texture2D( map, vMapUv, uvBias )"));
+            + (packed ? `vec4 texelLeaf = texture2D(map, vMapUv, uvBias);
+            diffuseColor.rgb *= texelLeaf.r * texelLeaf.r * vec3(0.48, 0.57, 0.46);
+            diffuseColor.a *= texelLeaf.a;` : THREE.ShaderChunk.map_fragment.replace("texture2D( map, vMapUv )", "texture2D( map, vMapUv, uvBias )")));
         // Blender atlases have soft, antialiased alpha: the alpha test then gives a
         // crisp edge at any magnification (sharpened to one pixel by three's
         // alpha-to-coverage path). Mipmapping averages alpha down, which would thin
@@ -576,7 +643,7 @@ export function foliageMaterial(glowColor = null, map = null, recolor = false, w
             #endif
             #include <alphatest_fragment>`);
     };
-    m.customProgramCacheKey = () => "foliage" + (glowColor || "") + (map ? "atlas3" : "") + (recolor ? "rc" + recolor : "") + (selfGlow ? "self" : "") + "sss-shade3";
+    m.customProgramCacheKey = () => "foliage" + (glowColor || "") + (map ? "atlas3" : "") + (recolor ? "rc" + recolor : "") + (selfGlow ? "self" : "") + (packed ? "packed" : "") + "sss-shade3";
     return addWind(m, wind, map ? "all" : true);
 }
 export const UV_BARK = [0.02, 0.0, 0.48, 1.0], UV_LEAVES = [0.5, 0.0, 1.0, 1.0];
