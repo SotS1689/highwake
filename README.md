@@ -65,7 +65,7 @@ Push the folder to a GitHub repo under SotS1689 and turn on GitHub Pages. The li
 - `js/noise.js`: seeded simplex noise and random numbers (no three.js, so the mesher worker can use it).
 - `js/dragonModel.js`: loads the Blender-built dragon (`models/dragon.glb`) and drives its animations; `js/dragon.js` is the code-built fallback and owns the skin shader.
 - `tools/blender/`: Blender scripts that build `models/dragon.glb` and `models/creatures.glb` (see `docs/graphics-roadmap.md`). `?dragon=classic` uses the code-built dragon and creatures.
-- `models/rocks.glb` and `models/trees.glb`: the rock and tree kits, built by `tools/blender/build_rocks.py` and `build_trees.py` (which also renders the leaf atlases in `tex/`). `?trees=classic` uses the old code-built trees.
+- `models/rocks.glb` and `models/trees.glb`: the rock and tree kits, built by `tools/blender/build_rocks.py` and `build_trees.py` (which also render the leaf atlases and `broken.jpg`, the cracked-stone relief, in `tex/`). `?trees=classic` uses the old code-built trees.
 - `tools/make_bark_normal.py`: makes the bark normal map `tex/bark_n.jpg` from the bark photo.
 - `js/game.js`: renderer, the frame loop, collisions, puzzles, achievements and saving.
 - `js/audio.js`: synthesized wind, score, whale song, chimes, bell and thunder (no audio files).

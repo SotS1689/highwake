@@ -189,7 +189,7 @@ export class Landmarks {
             sh.uniforms.uCrown = this.crownGlow;
             sh.fragmentShader = sh.fragmentShader
                 .replace("uniform float uGlow;", "uniform float uGlow; uniform float uCrown;")
-                .replace("(0.01 + uGlow * uGlow * 2.6)", "(0.05 + uCrown * 3.0)");
+                .replace("(0.01 + uGlow * uGlow * 0.95)", "(0.05 + uCrown * 3.0)");
         };
         cm.customProgramCacheKey = () => "crown";
         const ring = new THREE.Mesh(g, cm);
@@ -573,7 +573,7 @@ export class Landmarks {
             hearts.push([tip.x, tip.y - 1.2, tip.z, 9 + rand() * 9]);
         }
         const mesh = (parts, mat) => { const m = new THREE.Mesh(buildParts(parts), mat); m.position.copy(base); this.scene.add(m); return m; };
-        const barkMat = glowMaterial({ roughness: 0.85 }, "#7fe8ff", false, "bark");
+        const barkMat = glowMaterial({ roughness: 0.85 }, "#7fe8ff", true, "bark");
         const crownMat = foliageMaterial("#8ff3ff", textures().alien, 1.45, 0.12, true);
         crownMat.userData.cards = true;   // every leaf card swings on its own stem (gfx.js addWind)
         const crownLoMat = foliageMaterial("#8ff3ff", textures().alien, 1.45, 0.12, true);

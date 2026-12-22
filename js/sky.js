@@ -21,12 +21,12 @@ export const CLOUD_GLSL = `
 
 // Key colours by sun elevation (degrees)
 const KEYS = [
-    { e: -25, zen: [0.004, 0.008, 0.03], hor: [0.02, 0.04, 0.09], sun: [0.25, 0.35, 0.6], si: 0.35, hemi: 0.35, glow: 1.0, cloudLit: [0.10, 0.13, 0.22], cloudSh: [0.03, 0.05, 0.10] },
-    { e: -7, zen: [0.02, 0.03, 0.10], hor: [0.20, 0.12, 0.20], sun: [0.45, 0.35, 0.55], si: 0.4, hemi: 0.4, glow: 0.85, cloudLit: [0.30, 0.22, 0.32], cloudSh: [0.07, 0.07, 0.14] },
-    { e: 0, zen: [0.08, 0.13, 0.32], hor: [0.95, 0.45, 0.25], sun: [1.0, 0.45, 0.2], si: 1.2, hemi: 0.55, glow: 0.45, cloudLit: [1.0, 0.55, 0.38], cloudSh: [0.22, 0.18, 0.30] },
-    { e: 7, zen: [0.12, 0.25, 0.55], hor: [1.0, 0.70, 0.48], sun: [1.0, 0.72, 0.45], si: 2.4, hemi: 0.8, glow: 0.15, cloudLit: [1.0, 0.82, 0.62], cloudSh: [0.38, 0.38, 0.50] },
-    { e: 20, zen: [0.06, 0.24, 0.66], hor: [0.52, 0.70, 0.92], sun: [1.0, 0.92, 0.80], si: 3.0, hemi: 1.0, glow: 0.05, cloudLit: [1.0, 0.97, 0.93], cloudSh: [0.40, 0.48, 0.64] },
-    { e: 70, zen: [0.04, 0.20, 0.62], hor: [0.48, 0.68, 0.92], sun: [1.0, 0.97, 0.92], si: 3.3, hemi: 1.05, glow: 0.03, cloudLit: [1.0, 1.0, 1.0], cloudSh: [0.42, 0.50, 0.66] },
+    { e: -25, zen: [0.004, 0.008, 0.03], hor: [0.02, 0.04, 0.09], sun: [0.38, 0.5, 0.8], si: 2.1, hemi: 2.3, glow: 1.0, cloudLit: [0.10, 0.13, 0.22], cloudSh: [0.03, 0.05, 0.10] },
+    { e: -7, zen: [0.02, 0.03, 0.10], hor: [0.20, 0.12, 0.20], sun: [0.45, 0.35, 0.55], si: 1.1, hemi: 1.9, glow: 0.85, cloudLit: [0.30, 0.22, 0.32], cloudSh: [0.07, 0.07, 0.14] },
+    { e: 0, zen: [0.08, 0.13, 0.32], hor: [0.95, 0.45, 0.25], sun: [1.0, 0.45, 0.2], si: 1.5, hemi: 1.15, glow: 0.45, cloudLit: [1.0, 0.55, 0.38], cloudSh: [0.22, 0.18, 0.30] },
+    { e: 7, zen: [0.12, 0.25, 0.55], hor: [0.95, 0.58, 0.39], sun: [1.0, 0.72, 0.45], si: 2.4, hemi: 0.8, glow: 0.15, cloudLit: [1.0, 0.82, 0.62], cloudSh: [0.38, 0.38, 0.50] },
+    { e: 20, zen: [0.06, 0.24, 0.66], hor: [0.34, 0.56, 0.88], sun: [1.0, 0.92, 0.80], si: 3.0, hemi: 1.0, glow: 0.05, cloudLit: [1.0, 0.97, 0.93], cloudSh: [0.40, 0.48, 0.64] },
+    { e: 70, zen: [0.04, 0.20, 0.62], hor: [0.28, 0.52, 0.88], sun: [1.0, 0.97, 0.92], si: 3.3, hemi: 1.05, glow: 0.03, cloudLit: [1.0, 1.0, 1.0], cloudSh: [0.42, 0.50, 0.66] },
 ];
 
 function sampleKeys(elev) {
@@ -158,7 +158,7 @@ export class Sky {
                             float dust = smoothstep(0.48, 0.68, fbm(sd3 * 9.0 + 3.0)) * exp(-gl * gl * 60.0);
                             float core = pow(max(dot(sd3, normalize(vec3(-0.85, 0.45, 0.2))), 0.0), 6.0);
                             sky = band * (0.35 + f * 0.9) * (1.0 - dust * 0.85);
-                            col += mix(vec3(0.11, 0.1, 0.2), vec3(0.42, 0.32, 0.24), core) * sky * (1.0 + core * 2.5) * uNight * hor;
+                            col += mix(vec3(0.11, 0.1, 0.2), vec3(0.42, 0.32, 0.24), core) * sky * (1.0 + core * 1.1) * uNight * hor;
                         }
                         // nebulae: glowing clouds of hydrogen red, oxygen teal and violet
                         col += nebula(sd3, normalize(vec3(-0.6, 0.55, 0.35)), 0.35, vec3(0.75, 0.12, 0.32), vec3(0.15, 0.55, 0.65), 1.0) * uNight * hor;
@@ -194,7 +194,7 @@ export class Sky {
                                 vec3 ringDay = mix(col, vec3(1.0), 0.6) * (0.9 + fwd * 0.4);
                                 col = mix(col, ringDay, a * 0.32 * (1.0 - uNight));
                                 col = mix(col, col * 0.35, a * uNight);
-                                col += rc * 1.4 * a * uNight;
+                                col += rc * 0.85 * a * uNight;
                             }
                         }
                     }
@@ -454,7 +454,8 @@ export class Sky {
         this.sun.color.setRGB(...c.sun);
         this.sun.intensity = c.si;
         this.hemi.color.setRGB(c.zen[0] * 2 + 0.25, c.zen[1] * 2 + 0.25, c.zen[2] * 1.6 + 0.3);
-        this.hemi.groundColor.setRGB(...c.cloudLit.map((v, k) => v * 0.45 + c.cloudSh[k] * 0.35));
+        // (at night a little moonlight comes back up off the clouds, so rock undersides aren't black)
+        this.hemi.groundColor.setRGB(...c.cloudLit.map((v, k) => v * 0.45 + c.cloudSh[k] * 0.35 + [0.09, 0.12, 0.2][k] * night));
         this.hemi.intensity = c.hemi;
 
         // haze: horizon colour, warmer when looking toward the sun
@@ -463,7 +464,8 @@ export class Sky {
         const haze = new THREE.Color().setRGB(...c.hor).lerp(new THREE.Color().setRGB(...c.sun).multiplyScalar(0.9), toward * 0.25 * (1 - night));
         this.scene.fog.color.copy(haze);
         shared.uHaze.value.copy(haze);
-        this.domeU.uBelow.value.setRGB(...c.cloudLit.map((v, k) => v * 0.55 + c.hor[k] * 0.45));
+        // the far edge of the clouds takes mostly the horizon's colour, so the distance reads blue, not white
+        this.domeU.uBelow.value.setRGB(...c.cloudLit.map((v, k) => v * 0.28 + c.hor[k] * 0.72));
         this.seaU.uLit.value.setRGB(...c.cloudLit);
         this.seaU.uShade.value.setRGB(...c.cloudSh);
         this.seaU.uFar.value.copy(this.domeU.uBelow.value);

@@ -26,6 +26,7 @@ export const shared = {
     // a sharper copy than usual without shimmering: the blending settles the extra detail.
     // Game sets it lower still when the scene is drawn smaller than the screen.
     uLodBias: { value: -0.5 },
+    uRockFine: { value: 1 },     // 1: the finest grain in the rock's surface too (high and ultra)
 };
 
 // Push (in metres, world space) that the dragon's air gives a plant at world point wp:
@@ -186,7 +187,7 @@ export function textures() {
         return t;
     };
     TEX = {
-        cliff: get("cliff_c.jpg"), cliffN: get("cliff_n.jpg", false), rock: get("rock_c.jpg"),
+        cliff: get("cliff_c.jpg"), cliffN: get("cliff_n.jpg", false), rock: get("rock_c.jpg"), broken: get("broken.jpg", false),
         grass: get("grass_c.jpg"), grassN: get("grass_n.jpg", false), tree: get("tree_atlas.png"), bark: get("bark_c.jpg"), barkN: get("bark_n.jpg", false),
         leaves: get("leaves.png"), undergrowth: get("undergrowth.png"), alien: get("alien.png"),
     };
@@ -203,8 +204,8 @@ export function texturesReady() {
 // Triplanar rock and grass detail. Texture colour is divided by its average so the
 // art-directed vertex colours keep their hue and the photo adds the grain.
 const DETAIL_GLSL = `
-    uniform sampler2D tCliff, tCliffN, tRock, tGrass, tGrassN, tBark;
-    uniform float uLodBias;
+    uniform sampler2D tCliff, tCliffN, tRock, tGrass, tGrassN, tBark, tBroken;
+    uniform float uLodBias, uRockFine;
     varying vec3 vNW;
     // The texture is projected along each of the three axes and blended by how much the
     // surface faces that axis. Most pixels face one axis almost entirely (flat ground, a
@@ -223,6 +224,15 @@ const DETAIL_GLSL = `
         return c / max(n, 1e-3);
     }
     #define triC(t, p, w, s) triC2(t, p, w, s, gX, gY)
+    // broken stone (tex/broken.jpg): xyz the slope to add to the normal, w how open the spot is
+    vec4 triB(vec3 p, vec3 w, float s, vec3 gx, vec3 gy){
+        float k = s * exp2(uLodBias); vec4 r = vec4(0.0); float n = 0.0;
+        vec3 dx = gx * k, dy = gy * k;
+        if (w.x > 0.05) { vec3 a = textureGrad(tBroken, p.zy*s, dx.zy, dy.zy).xyz; r += vec4(0., a.y*2.-1., a.x*2.-1., a.z)*w.x; n += w.x; }
+        if (w.y > 0.05) { vec3 b = textureGrad(tBroken, p.xz*s, dx.xz, dy.xz).xyz; r += vec4(b.x*2.-1., 0., b.y*2.-1., b.z)*w.y; n += w.y; }
+        if (w.z > 0.05) { vec3 c = textureGrad(tBroken, p.xy*s, dx.xy, dy.xy).xyz; r += vec4(c.x*2.-1., c.y*2.-1., 0., c.z)*w.z; n += w.z; }
+        return r / max(n, 1e-3);
+    }
     vec3 triN(sampler2D t, vec3 p, vec3 w, float s){
         float k = s * exp2(uLodBias);
         vec3 dx = gX * k, dy = gY * k, r = vec3(0.0);
@@ -236,6 +246,8 @@ const DETAIL_COLOR = `
     gX = dFdx(vVW); gY = dFdy(vVW);
     vec3 nW = normalize(vNW);
     vec3 bw = pow(abs(nW), vec3(4.0)); bw /= (bw.x + bw.y + bw.z);
+    // minor projections fade out completely, so most pixels look up one or two, not three
+    bw = max(bw - 0.12, 0.0); bw /= (bw.x + bw.y + bw.z);
     float grassW = smoothstep(0.008, 0.05, vColor.g - vColor.r);
     vec3 cd = vec3(1.0), gd = vec3(1.0), pert = vec3(0.0);
     #ifdef BARK
@@ -256,7 +268,25 @@ const DETAIL_COLOR = `
         float mixK = 0.35 + 0.4 * smoothstep(0.2, 0.8, nB + (nA - 0.5) * 0.3);
         cd = (triC(tCliff, wp, bw, 1.0/9.0) * (1.0 - mixK) + triC2(tCliff, rp, bw, 1.0/53.0, vec3(0.788 * gX.x - 0.616 * gX.z, gX.y * 0.93, 0.616 * gX.x + 0.788 * gX.z), vec3(0.788 * gY.x - 0.616 * gY.z, gY.y * 0.93, 0.616 * gY.x + 0.788 * gY.z)) * mixK) / vec3(0.19, 0.179, 0.135);
         if (nW.y < -0.15) cd = mix(cd, triC2(tRock, wp.zyx, bw.zyx, 1.0/16.0, gX.zyx, gY.zyx) / vec3(0.084, 0.0785, 0.066), smoothstep(-0.15, -0.6, nW.y));
-        pert += triN(tCliffN, wp, bw, 1.0/9.0) * (1.0 - grassW) * 0.9;
+        if (uRockFine > 0.5 && distance(cameraPosition, vVW) < 300.0) pert += triN(tCliffN, wp, bw, 1.0/9.0) * (1.0 - grassW) * 0.9;
+        // the stone is split into blocks and stepped beds: a finer relief, and the same one
+        // three times larger for the big forms, which is all that shows from far off (the finer
+        // one is skipped there). It wanes in places, so sound rock and shattered rock
+        // alternate along a cliff.
+        vec3 bp = vVW + (vec3(nB, nB, 1.0 - nB) - 0.5) * vec3(60.0, 25.0, 60.0);
+        float nearB = 1.0 - smoothstep(900.0, 1500.0, distance(cameraPosition, vVW));
+        float shat = (0.55 + 0.45 * smoothstep(0.3, 0.6, nB)) * (1.0 - grassW), cav = 1.0;
+        if (nearB > 0.0) {
+            vec4 b1 = triB(bp, bw, 1.0/96.0, gX, gY);
+            pert += b1.xyz * 1.15 * shat * nearB;
+            cav *= mix(1.0, clamp(b1.w * 1.55, 0.25, 1.35), nearB);
+        }
+        {
+            vec4 b2 = triB(bp.zyx * vec3(1.0, 1.0, -1.0) + 37.0, bw.zyx, 1.0/310.0, gX.zyx, gY.zyx);
+            pert += vec3(-b2.z, b2.y, b2.x) * 0.95 * shat;
+            cav *= clamp(0.35 + b2.w, 0.5, 1.2);
+        }
+        cd *= mix(1.0, cav, shat);
         // rock beds: irregular bands from noise stretched sideways (no fixed spacing, so
         // they never read as ruled lines), tilting and pinching out across the face, and
         // big warm/cool patches so a cliff isn't one flat brown
@@ -270,6 +300,10 @@ const DETAIL_COLOR = `
         pert += vec3(gn.x, 0.0, gn.y) * grassW * 0.6;
     }
     gd = pow(gd, vec3(1.5));
+    // calm the grass: the vertex green (which also marks where grass grows) is pulled most
+    // of the way to a soft, slightly warm sage, wandering a little across the island
+    float gLum = dot(diffuseColor.rgb, vec3(0.2126, 0.7152, 0.0722));
+    diffuseColor.rgb = mix(diffuseColor.rgb, gLum * 1.25 * mix(vec3(0.98, 1.08, 0.5), vec3(0.8, 1.08, 0.74), vn3(vVW * 0.006 + 5.0)), grassW * 0.72);
     vec3 det = mix(cd, gd, grassW);
     det *= 1.0 - 0.3 * grassW * (1.0 - grassW) * 4.0;       // darker soil where grass meets rock
     det = mix(vec3(dot(det, vec3(0.3333))), det, 0.45);
@@ -303,29 +337,44 @@ export function glowMaterial(opts = {}, glowColor = null, veins = false, detail 
             .replace("#include <begin_vertex>", "#include <begin_vertex>\nvGlow = glow;");
         sh.fragmentShader = sh.fragmentShader
             .replace("#include <common>", "#include <common>\nuniform float uGlow;\nuniform vec3 uGlowColor;\nvarying float vGlow;")
-            .replace("#include <emissivemap_fragment>", "#include <emissivemap_fragment>\ntotalEmissiveRadiance += uGlowColor * vGlow * (0.01 + uGlow * uGlow * 2.6);");
+            .replace("#include <emissivemap_fragment>", "#include <emissivemap_fragment>\ntotalEmissiveRadiance += uGlowColor * vGlow * (0.01 + uGlow * uGlow * 0.95);");
         if (veins || detail) {
             sh.vertexShader = sh.vertexShader
                 .replace("varying float vGlow;", "varying float vGlow;\nvarying vec3 vVW;")
-                .replace("vGlow = glow;", "vGlow = glow;\nvVW = (modelMatrix * vec4(transformed, 1.0)).xyz;");
+                .replace("vGlow = glow;", `vGlow = glow;
+                #ifdef USE_INSTANCING
+                vVW = (modelMatrix * instanceMatrix * vec4(transformed, 1.0)).xyz;
+                #else
+                vVW = (modelMatrix * vec4(transformed, 1.0)).xyz;
+                #endif`);
             sh.fragmentShader = sh.fragmentShader
                 .replace("varying float vGlow;", "varying float vGlow;\nvarying vec3 vVW;" + VEIN_GLSL);
-            if (veins) sh.fragmentShader = sh.fragmentShader.replace("uGlowColor * vGlow *", "uGlowColor * vGlow * veins(vVW) *");
+            // (the Worldtree's bark: finer veins over a faint overall shimmer)
+            if (veins) sh.fragmentShader = sh.fragmentShader.replace("uGlowColor * vGlow *",
+                detail === "bark" ? "uGlowColor * vGlow * (0.06 + 1.5 * veins(vVW * 2.2)) *" : "uGlowColor * vGlow * veins(vVW) *");
         }
         if (detail) {
             const T = textures();
-            Object.assign(sh.uniforms, { uLodBias: shared.uLodBias, tCliff: { value: T.cliff }, tCliffN: { value: T.cliffN }, tRock: { value: T.rock }, tGrass: { value: T.grass }, tGrassN: { value: T.grassN }, tBark: { value: T.bark } });
+            Object.assign(sh.uniforms, { uLodBias: shared.uLodBias, uRockFine: shared.uRockFine, tCliff: { value: T.cliff }, tCliffN: { value: T.cliffN }, tRock: { value: T.rock }, tGrass: { value: T.grass }, tGrassN: { value: T.grassN }, tBark: { value: T.bark }, tBroken: { value: T.broken } });
             if (detail === "bark") sh.fragmentShader = "#define BARK\n" + sh.fragmentShader;
             sh.vertexShader = sh.vertexShader
                 .replace("varying vec3 vVW;", "varying vec3 vVW;\nvarying vec3 vNW;")
-                .replace("vVW = (modelMatrix", "vNW = normalize(mat3(modelMatrix) * objectNormal);\nvVW = (modelMatrix");
+                .replace("vGlow = glow;", `vGlow = glow;
+                {
+                    vec3 on = objectNormal;
+                    #ifdef USE_INSTANCING
+                    mat3 im = mat3(instanceMatrix);
+                    on = im * (on / vec3(dot(im[0], im[0]), dot(im[1], im[1]), dot(im[2], im[2])));
+                    #endif
+                    vNW = normalize(mat3(modelMatrix) * on);
+                }`);
             sh.fragmentShader = sh.fragmentShader
                 .replace("varying vec3 vVW;", "varying vec3 vVW;" + DETAIL_GLSL)
                 .replace("#include <color_fragment>", "#include <color_fragment>" + DETAIL_COLOR)
                 .replace("#include <normal_fragment_maps>", "#include <normal_fragment_maps>\nnormal = normalize((viewMatrix * vec4(normalize(nW + pert), 0.0)).xyz);");
         }
     };
-    m.customProgramCacheKey = () => "glow" + (glowColor || "") + (veins ? "v" : "") + (detail ? "d3" + detail : "");
+    m.customProgramCacheKey = () => "glow" + (glowColor || "") + (veins ? "v" : "") + (detail ? "d4" + detail : "");
     return m;
 }
 

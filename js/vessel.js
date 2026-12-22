@@ -386,7 +386,8 @@ export class ChaseCamera {
     constructor(camera) {
         this.cam = camera;
         this.mode = 0;
-        this.modes = [{ d: 30, h: 7.5 }, { d: 17, h: 4.2 }, { d: 75, h: 17 }];
+        // high enough to look down on the dragon's back and the spread of its wings
+        this.modes = [{ d: 22, h: 12 }, { d: 14, h: 7 }, { d: 70, h: 25 }];
         this.pos = new THREE.Vector3();
         this.up = new THREE.Vector3(0, 1, 0);
         this.shake = 0;
@@ -417,7 +418,11 @@ export class ChaseCamera {
         const upWant = settings.camroll ? v.up.clone() : UP.clone().lerp(v.up, THREE.MathUtils.smoothstep(steep, 0.6, 0.9) + (v.up.y < 0 ? 1 : 0)).normalize();
         if (!v.barrel) this.up.lerp(upWant, 1 - Math.exp(-dt * 4)).normalize();
         // (hovering, look along the heading rather than up the raised nose)
-        const look = v.pos.clone().addScaledVector(v.hover > 0 ? v.fwd.clone().lerp(v.vdir, v.hover) : v.fwd, 40);
+        const ahead = v.hover > 0 ? v.fwd.clone().lerp(v.vdir, v.hover) : v.fwd;
+        // in a hard climb the camera lags below the nose, and hovering the tail hangs: look less far ahead, so the
+        // tail stays on screen
+        const inLine = v.pos.clone().sub(this.pos).normalize().dot(ahead) * Math.hypot(m.d, m.h) / m.d;
+        const look = v.pos.clone().addScaledVector(ahead, 32 * (1 - 0.6 * v.hover) * THREE.MathUtils.clamp(inLine, 0.2, 1) ** 3);
         this.cam.position.copy(this.pos);
         if (this.shake > 0) {
             this.cam.position.add(new THREE.Vector3((Math.random() - 0.5), (Math.random() - 0.5), (Math.random() - 0.5)).multiplyScalar(this.shake));

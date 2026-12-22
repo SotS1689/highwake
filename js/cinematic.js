@@ -77,7 +77,7 @@ export class Cinematic {
         // grade uniforms, read by the final pass
         this.gradeU = {
             uTime: { value: 0 }, uShadowTint: { value: new THREE.Color() }, uHighTint: { value: new THREE.Color() },
-            uSplit: { value: 0.12 }, uSat: { value: 1.08 }, uContrast: { value: 1.04 }, uVignette: { value: 0.32 },
+            uSplit: { value: 0.12 }, uSat: { value: 1.08 }, uContrast: { value: 1.1 }, uVignette: { value: 0.1 },
             uGrain: { value: 0.025 }, uFringe: { value: 0 },
         };
         this._v = new THREE.Vector3();
@@ -117,7 +117,7 @@ export class Cinematic {
         gu.uShadowTint.value.copy(DAY.sh).lerp(GOLD.sh, gold).lerp(NIGHT.sh, night);
         gu.uHighTint.value.copy(DAY.hi).lerp(GOLD.hi, gold).lerp(NIGHT.hi, night);
         gu.uSplit.value = 0.1 + gold * 0.1 + night * 0.06;
-        gu.uSat.value = 1.06 + gold * 0.1 - night * 0.08;
+        gu.uSat.value = 1.14 + gold * 0.1 - night * 0.08;
         gu.uTime.value = time;
         // fringe builds at high speed, like air distorting the lens
         const target = THREE.MathUtils.smoothstep(speed, 110, 170) * 0.035;
