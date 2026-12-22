@@ -1,7 +1,7 @@
 // Builds island meshes (in workers), forests, hanging vines and waterfalls.
 
 import * as THREE from "three";
-import { entitySDF } from "./world.js";
+import { entitySDF, bedAt, poolRadius } from "./world.js";
 import { shared, glowMaterial, foliageMaterial, barkMaterial, addWind, buildParts, M4, SHADER_END, textures, UV_BARK as BARK, UV_LEAVES as LEAVES, ATLAS_HANGING } from "./gfx.js";
 import { mulberry32 } from "./noise.js";
 import { addBlossoms, blossomMaterial } from "./blossoms.js";
@@ -790,7 +790,7 @@ class Ground {
         const P = r.position, N = r.normal, C = r.color;
         const c = e.cell || 8, per = (c * c) / 45;
         const rand = mulberry32((e.seed || 5) * 131 + 9);
-        const map = new Map();
+        const map = new Map(), near = { edge: Infinity, level: 0 };
         const t = new THREE.Vector3(), b = new THREE.Vector3(), n = new THREE.Vector3();
         for (let v = 0; v < P.length / 3; v++) {
             const ny = N[v * 3 + 1];
@@ -805,11 +805,13 @@ class Ground {
             while (k--) {
                 const du = (rand() - 0.5) * c, dv = (rand() - 0.5) * c;
                 const x = P[v * 3] + t.x * du + b.x * dv, y = P[v * 3 + 1] + t.y * du + b.y * dv - 0.4, z = P[v * 3 + 2] + t.z * du + b.z * dv;
-                const q = rand();
-                const ty = meadow > 0.35 ? (q < 0.55 ? 2 : 0) : q < 0.55 ? 0 : q < 0.75 ? 1 : q < 0.9 ? 3 : 2;
+                bedAt(e, x, z, near);
+                if (near.edge < 0.5) continue;
+                const q = rand(), bank = near.edge < 9;
+                const ty = bank ? (q < 0.6 ? 1 : 0) : meadow > 0.35 ? (q < 0.55 ? 2 : 0) : q < 0.55 ? 0 : q < 0.75 ? 1 : q < 0.9 ? 3 : 2;
                 const key = Math.floor(x / this.CHUNK) + "," + Math.floor(z / this.CHUNK);
                 if (!map.has(key)) map.set(key, []);
-                map.get(key).push(x + e.pos[0], y + e.pos[1], z + e.pos[2], ty, 0.7 + rand() * 0.6, rand() * 6.283);
+                map.get(key).push(x + e.pos[0], y + e.pos[1], z + e.pos[2], ty, (0.7 + rand() * 0.6) * (bank ? 1.25 : 1), rand() * 6.283);
             }
         }
         for (const list of map.values()) {
@@ -932,6 +934,7 @@ class Rocks {
             if (grey) return new THREE.Color(0.8, 0.8, 0.8);    // the ground there is grass, not rock
             return new THREE.Color(Math.min(1.6, cr / BASE[0]), Math.min(1.6, cg / BASE[1]), Math.min(1.6, cb / BASE[2]));
         };
+        const near = { edge: Infinity, level: 0 };
         for (let v = 0; v < P.length / 3; v++) {
             n.set(N[v * 3], N[v * 3 + 1], N[v * 3 + 2]);
             const x = P[v * 3], y = P[v * 3 + 1], z = P[v * 3 + 2];
@@ -940,6 +943,8 @@ class Rocks {
             const area = c * c;
             if (n.y > 0.75) {
                 if (rand() > (area / 2500) * clump * 2.5) continue;
+                bedAt(e, x, z, near);
+                if (near.edge < 6) continue;        // the water has stones of its own (_banks)
                 const sc = (4 + rand() * rand() * 14) * k;
                 // half sunk, leaning with the slope
                 p.set(x, y - sc * 0.3, z).add(O);
@@ -953,9 +958,11 @@ class Rocks {
                 p.set(x, y, z).addScaledVector(n, -sc * 0.5).add(O);
                 q.setFromUnitVectors(Y, DOWN.clone().lerp(n, 0.3).normalize()).multiply(q2.setFromAxisAngle(Y, rand() * 6.28));
                 s.set(sc * 1.3, sc * (1 + rand() * 0.6), sc * 1.3);
+                if (entitySDF(e, x - n.x * sc, y + sc * 0.8, z - n.z * sc) > 0) continue;      // a thin ledge: its root would stick out on top
                 lists.shard.push([m4.compose(p, q, s).clone(), tint(v, false)]);
             }
         }
+        this._banks(e, lists, k);
         this._crags(e, r, lists, tint);
         const g = { e, lo: [] };
         for (const [name, list] of Object.entries(lists)) {
@@ -971,6 +978,41 @@ class Rocks {
             this.swap.add(list.map(([m, c]) => ({ m, c })), [im], [[this.kit[name].hi, mat]]);
         }
         this.groups.push(g);
+    }
+
+    // Stones along the water: a tumbled ring round each spring (heaped on one side, where
+    // the water wells out from under them), and a scatter down both banks of the stream,
+    // with a few standing in it.
+    _banks(e, lists, k) {
+        const W = e.water;
+        if (!W) return;
+        const rand = mulberry32((e.seed || 7) * 419 + 11);
+        const m4 = new THREE.Matrix4(), q = new THREE.Quaternion(), s = new THREE.Vector3(), p = new THREE.Vector3(), E = new THREE.Euler();
+        const grey = new THREE.Color(0.78, 0.78, 0.8), near = { edge: 0, level: 0 };
+        const put = (x, z, sc, sink) => {
+            const bed = bedAt(e, x, z, near);
+            if (bed === Infinity) return;
+            let y = bed + 4;
+            while (y > bed - 30 && entitySDF(e, x, y, z) > 0) y -= 1;      // the ground may lie below its limit
+            p.set(x + e.pos[0], y - sc * sink + e.pos[1], z + e.pos[2]);
+            q.setFromEuler(E.set((rand() - 0.5) * 0.5, rand() * 6.28, (rand() - 0.5) * 0.5));
+            s.set(sc * (0.8 + rand() * 0.5), sc * (0.6 + rand() * 0.5), sc * (0.8 + rand() * 0.5));
+            lists[rand() < 0.5 ? "boulder1" : "boulder2"].push([m4.compose(p, q, s).clone(), grey]);
+        };
+        for (const o of W.pools) {
+            const heap = rand() * 6.28, n = Math.round(10 + o.r * 0.45);
+            for (let i = 0; i < n; i++) {
+                const a = (i / n) * 6.28 + (rand() - 0.5) * 0.5, h = Math.max(0, Math.cos(a - heap)), R = poolRadius(o, a);
+                if (rand() > 0.55 + h) continue;
+                put(o.x + Math.cos(a) * (R + rand() * 4 * k), o.z + Math.sin(a) * (R + rand() * 4 * k), (2.5 + rand() * 4 + h * h * 9 * rand()) * k, 0.3);
+            }
+        }
+        for (const pts of W.streams) for (let i = 1; i < pts.length - 1; i++) {
+            const a = pts[i - 1], b = pts[i], L = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1, nx = -(b[1] - a[1]) / L, nz = (b[0] - a[0]) / L;
+            const steep = Math.min(1, (a[2] - b[2]) / L / 0.25);
+            for (const sd of [-1, 1]) if (rand() < 0.3 + 0.4 * steep) { const o = (b[3] + (rand() - 0.25) * 5 * k) * sd; put(b[0] + nx * o, b[1] + nz * o, (1.8 + rand() * rand() * 7) * k, 0.3); }
+            if (rand() < 0.12 + 0.3 * steep && b[3] > 4) { const o = (rand() - 0.5) * b[3] * 1.2; put(b[0] + nx * o, b[1] + nz * o, (W.depth * 0.9 + rand() * 2.5) * (e.small ? 0.8 : 1), 0.1); }
+        }
     }
 
     // Broken cliff faces: panels of cracked columns, ledges and blocks (crag1..4) laid over
@@ -1107,16 +1149,13 @@ export class Waterfalls {
                     ${SHADER_END}
                 }`,
         });
-        const rand = mulberry32(2024);
         for (const e of entities) {
             if (e.kind !== "island") continue;
-            for (const ang of e.falls || []) {
-                const f = this._place(e, ang, rand);
-                if (f) this.list.push(f);
-            }
+            this._place(e);
             if (e.risingFall) this._rising(e);
         }
         this.mesh = this._build(scene);
+        this.streams = this._buildStreams(scene, entities);
         this.spray = this._buildSpray(scene);
     }
 
@@ -1191,87 +1230,60 @@ export class Waterfalls {
 
     setPixelScale(px) { if (this.sprayU) this.sprayU.uPx.value = px; }
 
-    _surfaceY(e, x, z) {
-        for (let y = e.h * 1.2; y > -e.h * 2; y -= 3) if (entitySDF(e, x, y, z) < 0) return y;
-        return null;
-    }
-
-    _radiusAt(e, ang, y) {
-        const dx = Math.cos(ang), dz = Math.sin(ang);
-        for (let r = e.r * 1.8; r > 0; r -= 6) if (entitySDF(e, dx * r, y, dz * r) < 0) return r;
-        return 0;
-    }
-
-    _place(e, ang0, rand) {
-        // look for a lip that is the outermost point on its side, so water falls clear
-        for (let tries = 0; tries < 12; tries++) {
-            const ang = ang0 + (tries ? (rand() - 0.5) * 1.4 : 0);
-            const lipR = this._radiusAt(e, ang, e.h * 0.05);
-            if (!lipR) continue;
-            let maxBelow = 0;
-            for (const y of [-e.h * 0.4, -e.h * 0.8, -e.h * 1.3, -e.h * 2, -e.d * 0.4]) maxBelow = Math.max(maxBelow, this._radiusAt(e, ang, y));
-            if (maxBelow > lipR + 4) continue;
-            const dx = Math.cos(ang), dz = Math.sin(ang);
-            const inR = lipR - 30;
-            const topY = this._surfaceY(e, dx * inR, dz * inR);
-            if (topY === null) continue;
-            const w = (e.small ? 14 : 26) + rand() * 20;
-            const drop = (e.small ? 600 : 1000) + rand() * 700;
-            const seed = rand();
-            const f = this._path(e, ang, lipR, w, drop, seed);
-            // thinner strands leave the rim beside it and fall a shorter way
-            for (const sgn of [-1, 1]) {
-                const a2 = ang + (sgn * w * (0.62 + rand() * 0.35)) / lipR;
-                const r2 = this._radiusAt(e, a2, e.h * 0.05);
-                const k = 0.22 + rand() * 0.2, d2 = drop * (0.3 + rand() * 0.35), s2 = rand();
-                if (r2 && Math.abs(r2 - lipR) < 25) this.list.push({ ...this._path(e, a2, r2, w * k, d2, s2), strand: true });
+    // The falls of one island, where its streams reach the rim (js/streams.js)
+    _place(e) {
+        for (const o of e.water?.falls || []) {
+            const f = this._path(e, o, e.water.streams[o.stream]);
+            if (!o.main) f.strand = true;
+            else {
+                const i = f.drops.findIndex((v) => v >= o.drop * 0.6);
+                f.mist = f.pts[i < 0 ? f.pts.length - 1 : i].clone();
             }
-            const at = (d) => f.pts[f.drops.findIndex((v) => v >= d)] || f.pts[f.pts.length - 1];
-            return { ...f, mist: at(drop * 0.6).clone() };
+            this.list.push(f);
         }
-        return null;
     }
 
-    // The water's centre line at angle ang: over the ground to the rim, then a falling arc.
-    _path(e, ang, lipR, w, drop, seed) {
-        const dx = Math.cos(ang), dz = Math.sin(ang);
+    // The water's centre line: the last of the stream, then a falling arc from the lip.
+    _path(e, o, stream) {
+        const dx = Math.cos(o.ang), dz = Math.sin(o.ang), r0 = o.r, y0 = o.y, drop = o.drop;
         const P = (r, y) => new THREE.Vector3(e.pos[0] + dx * r, e.pos[1] + y, e.pos[2] + dz * r);
-        const ground = (r) => {
-            const y = this._surfaceY(e, dx * r, dz * r);
-            if (y === null) return null;
-            let lo = y, hi = y + 3;       // _surfaceY steps 3 m at a time: close in on the surface
-            for (let i = 0; i < 6; i++) { const m = (lo + hi) / 2; if (entitySDF(e, dx * r, m, dz * r) < 0) lo = m; else hi = m; }
-            return hi;
-        };
-        // the brook, until the ground falls away steeper than the water would
-        const run = [];
-        for (let r = lipR - (e.small ? 30 : 60); r <= lipR; r += 5) {
-            const y = ground(r);
-            if (y === null) break;
-            if (run.length && r > lipR - 30 && run[run.length - 1].y - y > 5) break;
-            run.push({ r, y });
+        const pts = [], drops = [];
+        let i = stream.length - 1;
+        while (i > 1 && Math.hypot(stream[i][0] - dx * r0, stream[i][1] - dz * r0) < (e.small ? 14 : 28)) i--;
+        for (; i < stream.length - 1; i++) {
+            const [x, z, y] = stream[i];
+            pts.push(new THREE.Vector3(e.pos[0] + x, e.pos[1] + y + 0.2, e.pos[2] + z)); drops.push(-Math.hypot(x - dx * r0, z - dz * r0));
         }
-        const r0 = run[run.length - 1].r, y0 = run[run.length - 1].y;
-        const pts = run.map((q) => P(q.r, q.y + 1.8)), drops = run.map((q) => q.r - r0);
-        const M = 34;
-        let out = 0;
+        pts.push(P(r0, y0 + 0.2)); drops.push(0);
+        const M = 34, arc = [[0, 0]];
         for (let k = 1; k <= M; k++) {
             const d = drop * Math.pow(k / M, 1.7);
             // thrown clear at about 5 m/s, but never through the rock below the lip
-            let o = 5 * Math.sqrt((2 * d) / 9.8);
-            if (d < 220) for (let r = r0 + o + 40; r > r0 + o; r -= 3) if (entitySDF(e, dx * r, y0 - d, dz * r) < 3) { o = r - r0 + 2; break; }
-            out = Math.max(out, o);
-            pts.push(P(r0 + out, y0 + 1.8 - d)); drops.push(d);
+            let a = 5 * Math.sqrt((2 * d) / 9.8);
+            if (d < 220) for (let r = r0 + a + 40; r > r0 + a; r -= 3) if (entitySDF(e, dx * r, y0 - d, dz * r) < 3) { a = r - r0 + 2; break; }
+            // where rock pushes it out it leaves early and sails over, with no jog in the sheet
+            while (arc.length > 1) {
+                const [d1, a1] = arc[arc.length - 1], [d2, a2] = arc[arc.length - 2];
+                if ((a1 - a2) * (d - d2) > (a - a2) * (d1 - d2)) break;
+                arc.pop();
+            }
+            arc.push([d, a]);
         }
-        return { pts, drops, w, drop, seed, len: drop - drops[0], dir: 1, lip: P(r0, y0), tangent: new THREE.Vector3(-dz, 0, dx), normal: new THREE.Vector3(dx, 0, dz) };
+        for (let k = 1, j = 1; k <= M; k++) {
+            const d = drop * Math.pow(k / M, 1.7);
+            while (arc[j][0] < d - 1e-6) j++;
+            const [d1, a1] = arc[j - 1], [d2, a2] = arc[j];
+            pts.push(P(r0 + a1 + ((a2 - a1) * (d - d1)) / (d2 - d1), y0 + 0.2 - d)); drops.push(d);
+        }
+        return { pts, drops, w: o.w, drop, seed: o.seed, len: drop - drops[0], dir: 1, lip: P(r0, y0), tangent: new THREE.Vector3(-dz, 0, dx), normal: new THREE.Vector3(dx, 0, dz) };
     }
 
     // half its width d metres below the lip
     _half(f, d) { return (f.w / 2) * (d < 0 ? Math.max(0.35, 0.8 + d * 0.008) : 0.8 + 4.2 * Math.pow(d / f.drop, 0.6) * Math.min(1, d / 60)); }
 
     _rising(e) {
-        // water that climbs from a pool on the summit into the sky
-        const topY = this._surfaceY(e, 0, 0) ?? e.h * 0.4;
+        // water that climbs from the pool on the summit into the sky
+        const topY = e.water.pools.find((p) => p.rising).y;
         for (let k = 0; k < 3; k++) {
             const a = (k / 3) * Math.PI * 2;
             const base = new THREE.Vector3(e.pos[0] + Math.cos(a) * 40, e.pos[1] + topY, e.pos[2] + Math.sin(a) * 40);
@@ -1326,6 +1338,111 @@ export class Waterfalls {
         geo.computeBoundingSphere();
         const m = new THREE.Mesh(geo, this.mat);
         m.renderOrder = 4;
+        m.frustumCulled = false;
+        scene.add(m);
+        return m;
+    }
+
+    // The springs and streams on the islands' tops: flat water lying in the beds that
+    // js/world.js shapes for it. One mesh for the whole sky.
+    _buildStreams(scene, entities) {
+        const pos = [], flow = [], edge = [], slope = [], idx = [];
+        // flow: metres along and across the stream; edge: metres in from the waterline,
+        // and how far the water is faded in where one piece takes over from another
+        const add = (e, x, y, z, u, v, ed, a, sl) => { pos.push(x + e.pos[0], y + e.pos[1], z + e.pos[2]); flow.push(u, v); edge.push(ed, a); slope.push(sl); };
+        const COLS = 8;
+        for (const e of entities) {
+            const W = e.water;
+            if (!W) continue;
+            for (const p of W.pools) {
+                const base = pos.length / 3, SEG = 48, rings = [0, 0.3, 0.6, 0.85, 1, 1.07];
+                for (const k of rings) for (let i = 0; i <= SEG; i++) {
+                    const a = (i / SEG) * Math.PI * 2, R = poolRadius(p, a), r = R * k;
+                    add(e, p.x + Math.cos(a) * r, p.y, p.z + Math.sin(a) * r, r, p.r, R - r, 1, -1);
+                }
+                for (let j = 0; j < rings.length - 1; j++) for (let i = 0; i < SEG; i++) {
+                    const a = base + j * (SEG + 1) + i, b = a + SEG + 1;
+                    idx.push(a, a + 1, b, a + 1, b + 1, b);
+                }
+            }
+            for (const pts of W.streams) {
+                // how far out of the pool each point is, so the stream takes over at its edge
+                const inPool = pts.map(([x, z]) => Math.min(...W.pools.map((p) => Math.hypot(x - p.x, z - p.z) - poolRadius(p, Math.atan2(z - p.z, x - p.x)))));
+                const first = Math.max(0, inPool.findIndex((d) => d > -8));
+                let along = 0, base = -1;
+                for (let i = first; i < pts.length; i++) {
+                    const [x, z, y, h] = pts[i], A = pts[Math.max(0, i - 1)], B = pts[Math.min(pts.length - 1, i + 1)];
+                    const L = Math.hypot(B[0] - A[0], B[1] - A[1]) || 1, nx = -(B[1] - A[1]) / L, nz = (B[0] - A[0]) / L;
+                    if (i > first) along += Math.hypot(x - A[0], z - A[1]);
+                    const fade = Math.min(1, (i - first) / 2), sl = Math.max(0, (A[2] - B[2]) / L), row = pos.length / 3;
+                    for (let c = 0; c <= COLS; c++) {
+                        const v = ((c / COLS) * 2 - 1) * (h + 2.5);
+                        add(e, x + nx * v, y + 0.06, z + nz * v, along, v, h - Math.abs(v), fade, sl);
+                    }
+                    if (base >= 0) for (let c = 0; c < COLS; c++) idx.push(base + c, row + c, base + c + 1, base + c + 1, row + c, row + c + 1);
+                    base = row;
+                }
+            }
+        }
+        const geo = new THREE.BufferGeometry();
+        for (const [k, a, n] of [["position", pos, 3], ["aFlow", flow, 2], ["aEdge", edge, 2], ["aSlope", slope, 1]]) geo.setAttribute(k, new THREE.Float32BufferAttribute(a, n));
+        geo.setIndex(idx);
+        const m = new THREE.Mesh(geo, new THREE.ShaderMaterial({
+            uniforms: this.u, transparent: true, depthWrite: false, side: THREE.DoubleSide, fog: false,
+            vertexShader: `
+                attribute vec2 aFlow, aEdge; attribute float aSlope;
+                varying vec2 vFlow, vEdge; varying float vSlope, vDist; varying vec3 vW;
+                void main(){
+                    vFlow = aFlow; vEdge = aEdge; vSlope = aSlope; vW = position;
+                    vec3 to = position - cameraPosition; vDist = length(to);
+                    // drawn a little nearer than it is, along the line of sight, so that the
+                    // coarser ground of a distant island doesn't cover it
+                    float near = 0.0012 + 0.011 * smoothstep(1500.0, 2300.0, vDist);
+                    gl_Position = projectionMatrix * viewMatrix * vec4(cameraPosition + to * (1.0 - near), 1.0);
+                }`,
+            fragmentShader: `
+                uniform float uTime, uGlow; uniform vec3 uSunColor, uHaze, uSunDir;
+                varying vec2 vFlow, vEdge; varying float vSlope, vDist; varying vec3 vW;
+                float h(vec2 p){ return fract(sin(dot(p, vec2(12.9898,78.233)))*43758.5453); }
+                float n(vec2 p){ vec2 i=floor(p), f=fract(p); f=f*f*(3.-2.*f); return mix(mix(h(i),h(i+vec2(1,0)),f.x), mix(h(i+vec2(0,1)),h(i+vec2(1,1)),f.x), f.y); }
+                void main(){
+                    float pool = step(vSlope, -0.5), s = max(vSlope, 0.0);
+                    float rapid = smoothstep(0.05, 0.3, s);
+                    // ripples: carried down the stream, or spreading from where the spring wells up
+                    float t = uTime * (3.5 + 6.0 * rapid);
+                    vec2 q = pool > 0.5 ? vW.xz : vec2(vFlow.x - t, vFlow.y * 1.7);
+                    vec2 drift = pool > 0.5 ? vec2(uTime * 0.7, -uTime * 0.5) : vec2(0.0);
+                    float far = smoothstep(900.0, 200.0, vDist);
+                    float a1 = n(q * 0.16 + drift * 0.2), a2 = n(q * 0.16 + vec2(0.6, 0.0) + drift * 0.2), a3 = n(q * 0.16 + vec2(0.0, 0.6) + drift * 0.2);
+                    float b1 = n(q * 0.55 - drift), b2 = n(q * 0.55 + vec2(0.5, 0.0) - drift), b3 = n(q * 0.55 + vec2(0.0, 0.5) - drift);
+                    vec2 slopeN = (vec2(a2 - a1, a3 - a1) * 0.35 + vec2(b2 - b1, b3 - b1) * 0.22 * far) * (0.35 + 0.65 * rapid + 0.25 * (1.0 - pool));
+                    float well = pool * exp(-pow(vFlow.x / (vFlow.y * 0.42), 2.0));       // the spring itself
+                    slopeN += well * vec2(cos(vFlow.x * 0.9 - uTime * 2.6)) * 0.07 * far;
+                    vec3 N = normalize(vec3(slopeN.x, 1.0, slopeN.y)), V = normalize(cameraPosition - vW);
+                    float light = clamp(dot(uHaze, vec3(0.33)) * 1.15, 0.06, 1.0);
+                    float deep = smoothstep(0.0, 11.0, vEdge.x);
+                    vec3 body = mix(vec3(0.13, 0.33, 0.29), vec3(0.02, 0.15, 0.17), deep) * light;
+                    body += vec3(0.05, 0.2, 0.2) * well * light;
+                    float fres = 0.03 + 0.97 * pow(1.0 - max(dot(N, V), 0.0), 5.0);
+                    vec3 R = reflect(-V, N);
+                    vec3 sky = mix(uHaze, uHaze * vec3(0.5, 0.68, 0.92), smoothstep(0.05, 0.7, R.y));
+                    vec3 col = mix(body, sky, clamp(fres + 0.06, 0.0, 1.0));
+                    col += uSunColor * pow(max(dot(R, uSunDir), 0.0), 320.0) * 2.2 * step(0.0, uSunDir.y);
+                    // broken water: white where it runs steep, in torn threads along the flow
+                    float th = n(vec2(q.x * 0.12, vFlow.y * 0.9)) * 0.55 + n(vec2(q.x * 0.3 + 9.0, vFlow.y * 2.1)) * 0.45;
+                    float foam = (1.0 - pool) * smoothstep(0.84 - 0.36 * rapid, 1.08 - 0.3 * rapid, th + 0.1 * rapid) * (0.6 + 0.3 * rapid);
+                    // a thin, broken line of froth where the water laps its bank
+                    foam = max(foam, smoothstep(1.9, 0.5, vEdge.x) * smoothstep(0.42, 0.72, n(q * 0.4 + 3.0)) * 0.55);
+                    col = mix(col, vec3(0.86, 0.93, 0.96) * (0.25 + 0.75 * light) * (0.5 + 0.5 * uSunColor), foam);
+                    col += vec3(0.1, 0.75, 0.9) * uGlow * (0.05 + 0.3 * well + 0.22 * foam);
+                    col = mix(col, uHaze, clamp(1.0 - exp(-vDist * 0.00008), 0., 1.));
+                    float a = mix(0.3, 0.88, deep);
+                    a = max(max(a, fres), foam) * smoothstep(-1.6, 0.7, vEdge.x) * vEdge.y;
+                    gl_FragColor = vec4(col, a);
+                    ${SHADER_END}
+                }`,
+        }));
+        m.renderOrder = 3;
         m.frustumCulled = false;
         scene.add(m);
         return m;

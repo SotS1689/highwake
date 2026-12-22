@@ -1,7 +1,7 @@
 // Surface-nets mesher for one island's signed-distance field, with vertex colours,
 // glow, ambient occlusion and spots for trees and hanging vines.
 
-import { entitySDF } from "./world.js";
+import { entitySDF, bedAt } from "./world.js";
 import { mulberry32 } from "./noise.js";
 
 const lin = (c) => Math.pow(c, 2.2);
@@ -113,6 +113,9 @@ export function meshEntity(e) {
     const vineChance = (c * c) / (32 * 32);
     const isBridge = e.kind === "bridge";
 
+    const near = { edge: Infinity, pool: Infinity, level: 0 };
+    const glade = e.small ? 0.6 : 1;      // trees stand back from the springs, so the water shows from the air
+
     for (let v = 0; v < nv; v++) {
         const x = pos[v * 3], y = pos[v * 3 + 1], z = pos[v * 3 + 2];
         // gradient from the sampled grid (no extra field evaluations)
@@ -134,7 +137,16 @@ export function meshEntity(e) {
         const under = isBridge ? smooth(0.2, -0.6, gy) * 0.6 : smooth(-H * 0.2, -H * 1.6, y) * smooth(0.3, -0.3, gy);
         r += (0.34 - r) * under; g += (0.34 - g) * under; bl += (0.40 - bl) * under;
         // grass and moss on the tops
-        const grass = smooth(0.5, 0.78, gy) * (isBridge ? 1 : smooth(-H * 0.6, -H * 0.2, y));
+        let grass = smooth(0.5, 0.78, gy) * (isBridge ? 1 : smooth(-H * 0.6, -H * 0.2, y));
+        // beside water: a stony bed, wet and dark below the waterline, then lush banks
+        near.edge = near.pool = Infinity;
+        if (e.water && y > -H * 0.5) bedAt(e, x, z, near);
+        const wet = near.edge < 30 && y < near.level + 25 ? smooth(4, -1.5, near.edge) : 0;
+        if (wet > 0) {
+            grass *= 1 - wet;
+            const k = wet * smooth(6, -1, near.edge);
+            r += (0.34 - r) * k; g += (0.33 - g) * k; bl += (0.29 - bl) * k;
+        }
         if (grass > 0) {
             const t = nA * 0.5 + 0.5;
             let gr = 0.13 + (0.06 - 0.13) * t, gg = 0.38 + (0.36 - 0.38) * t, gb = 0.15 + (0.30 - 0.15) * t;
@@ -155,7 +167,7 @@ export function meshEntity(e) {
         if (e.glowy) gw = Math.max(gw, grass * 0.8);
         glow[v] = gw;
 
-        if (!isBridge && gy > 0.84 && rand() < treeChance) {
+        if (!isBridge && gy > 0.84 && rand() < treeChance && near.edge > 16 * glade && near.pool > 42 * glade) {
             const forest = nz2.noise3(x * 0.0022 + 9, z * 0.0022, 3);
             if (forest > -0.25) trees.push(x, y, z, 1.0 + rand() * 0.8, rand());
         }

@@ -3,6 +3,7 @@
 // mesher worker (geometry), so it must stay free of three.js and DOM.
 
 import { makeNoise, mulberry32 } from "./noise.js";
+import { STREAMS } from "./streams.js";
 
 const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
 const smin = (a, b, k) => {
@@ -68,7 +69,7 @@ const ISLANDS = [
     {
         id: "verdance", name: "Verdance", pos: [-2600, 2500, -4600], r: 740, h: 280, d: 1450, sq: 0.95, seed: 41,
         holes: [{ gate: "Rootgate", a: [-120, -330, -1050], b: [-80, -330, 1050], r: 125 }],
-        falls: [0.9, 2.8, 5.0], trees: 1.3,
+        falls: [0.86, 2.95, 5.05], trees: 1.3,
     },
     {
         id: "ascension", name: "Ascension", pos: [5400, 2700, 2400], r: 460, h: 230, d: 1000, sq: 1.0, seed: 53,
@@ -206,6 +207,7 @@ export function buildWorld() {
             cell: def.small ? clamp(R / 30, 7.5, 10) : clamp(R / 50, 8, 18),
         };
         e.noise = makeNoise(def.seed);
+        e.water = waterIndex(STREAMS[e.id], e);
         e.bounds = islandBounds(e);
         entities.push(e);
     }
@@ -259,6 +261,71 @@ function islandBounds(e) {
 }
 
 // ---------------------------------------------------------------------------------
+// Springs and streams (js/streams.js): the bed they have worn into an island's top
+
+const BANK = 60;        // how far beyond the water's edge the ground is shaped, at most
+const poolRadius = (p, a) => p.r * (1 + 0.13 * Math.sin(2 * a + p.seed * 40) + 0.08 * Math.sin(3 * a + p.seed * 90) + 0.04 * Math.sin(7 * a + p.seed * 150));
+
+// squares of 40 m, each listing the pools and stream pieces that reach it
+function waterIndex(def, e) {
+    if (!def) return null;
+    const S = 40, cells = new Map(), segs = [];
+    const put = (x0, x1, z0, z1, item) => {
+        for (let i = Math.floor(x0 / S); i <= Math.floor(x1 / S); i++) for (let k = Math.floor(z0 / S); k <= Math.floor(z1 / S); k++) {
+            const c = i * 4096 + k;
+            if (!cells.has(c)) cells.set(c, []);
+            cells.get(c).push(item);
+        }
+    };
+    for (const p of def.pools) { const m = p.r * 1.25 + BANK; put(p.x - m, p.x + m, p.z - m, p.z + m, { pool: p }); }
+    def.streams.forEach((pts, si) => {
+        for (let i = 0; i < pts.length - 1; i++) {
+            const a = pts[i];
+            let b = pts[i + 1];
+            // the last piece runs on past the lip, so the water leaves through a notch
+            if (i === pts.length - 2) { const L = Math.hypot(b[0] - a[0], b[1] - a[1]); b = [b[0] + ((b[0] - a[0]) / L) * 45, b[1] + ((b[1] - a[1]) / L) * 45, b[2], b[3]]; }
+            const m = Math.max(a[3], b[3]) + BANK, seg = { a, b, si };
+            segs.push(seg);
+            put(Math.min(a[0], b[0]) - m, Math.max(a[0], b[0]) + m, Math.min(a[1], b[1]) - m, Math.max(a[1], b[1]) + m, seg);
+        }
+    });
+    return { ...def, S, cells, depth: Math.max(2, e.cell * 0.24) };
+}
+
+// Highest the ground may stand at (x, z) for the water to have its bed and banks (Infinity
+// away from water). With out: how far the nearest water's edge is (negative in the water),
+// the water's level there, and how far the nearest pool's edge is.
+export function bedAt(e, x, z, out = null) {
+    if (out) { out.edge = out.pool = Infinity; out.level = 0; }
+    const W = e.water;
+    if (!W) return Infinity;
+    const list = W.cells.get(Math.floor(x / W.S) * 4096 + Math.floor(z / W.S));
+    if (!list) return Infinity;
+    let bed = Infinity;
+    for (const s of list) {
+        let q, h, level, deep;
+        if (s.pool) {
+            const p = s.pool, dx = x - p.x, dz = z - p.z;
+            q = Math.hypot(dx, dz); h = poolRadius(p, Math.atan2(dz, dx)); level = p.y; deep = W.depth * 1.6;
+        } else {
+            const a = s.a, b = s.b, bx = b[0] - a[0], bz = b[1] - a[1];
+            const t = clamp(((x - a[0]) * bx + (z - a[1]) * bz) / (bx * bx + bz * bz), 0, 1);
+            q = Math.hypot(x - a[0] - bx * t, z - a[1] - bz * t); h = a[3] + (b[3] - a[3]) * t; level = a[2] + (b[2] - a[2]) * t; deep = W.depth;
+        }
+        const o = q - h;
+        if (o > BANK) continue;
+        const y = o < 0 ? level - deep * (1 - (q / h) * (q / h)) : level + 0.38 * o + 0.013 * o * o;
+        if (y < bed) bed = y;
+        if (out) {
+            if (o < out.edge) { out.edge = o; out.level = level; }
+            if (s.pool && o < out.pool) out.pool = o;
+        }
+    }
+    return bed;
+}
+export { poolRadius };
+
+// ---------------------------------------------------------------------------------
 // Signed distance, entity-local coordinates
 
 export function entitySDF(e, x, y, z) {
@@ -285,6 +352,12 @@ export function entitySDF(e, x, y, z) {
             disp += (n.ridged(x * f * 3, y * f * 0.6, z * f * 3, 3) - 0.6) * e.amp * 0.8 * u;
         }
         d += disp;
+    }
+
+    // springs and streams have worn their beds into the top
+    if (e.water && y > -H * 0.5) {
+        const bed = bedAt(e, x, z);
+        if (bed < Infinity) d = smax(d, (y - bed) * 0.86, 3);
     }
 
     for (const h of e.holes) {
