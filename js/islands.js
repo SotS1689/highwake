@@ -1,8 +1,8 @@
 // Builds island meshes (in workers), forests, hanging vines and waterfalls.
 
 import * as THREE from "three";
-import { entitySDF } from "./world.js";
-import { shared, glowMaterial, foliageMaterial, addWind, buildParts, M4, SHADER_END, textures, UV_BARK as BARK, UV_LEAVES as LEAVES, ATLAS_HANGING } from "./gfx.js";
+import { entitySDF, bedAt, poolRadius } from "./world.js";
+import { shared, glowMaterial, foliageMaterial, barkMaterial, addWind, buildParts, M4, SHADER_END, textures, UV_BARK as BARK, UV_LEAVES as LEAVES, ATLAS_HANGING } from "./gfx.js";
 import { mulberry32 } from "./noise.js";
 import { addBlossoms, blossomMaterial } from "./blossoms.js";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
@@ -52,12 +52,48 @@ async function loadTreeModels() {
     }
 }
 
-// The near trees' leaves: each branch card (a twig picture full of leaves) becomes two
-// smaller ones, one on the old stem and one further out along the twig and turned aside,
-// so the crown keeps its fullness and outline with leaves about two thirds the size.
-// Every card also learns its stem (aStem) and a phase of its own (aPhase), so the wind
-// shader can swing each card on its stem independently. The hanging filament curtains
-// (atlas cell 2) are left out: their fine strands shimmered into pixel noise.
+// The near trees' leaves. The Blender kit marks where each leafy branch end is with one flat
+// card; here each becomes a real little branch: a bare twig with sprigs set around it, each a
+// golden-angle turn on from the last and facing its own way, so leaves point in all directions.
+// Every sprig knows its stem (aStem) and has a rhythm of its own (aPhase) for the wind shader.
+// The hanging filament curtains (atlas cell 2) are left out: their fine strands shimmered.
+const SPRIGS = 6;
+const _camPos = new THREE.Vector3();
+// Levels of detail kept in one shape: the lists of triangles lie one after another, and
+// Vegetation._instanced picks the stretch to draw by distance.
+function setLods(g, lists) {
+    g.setIndex(lists.flat());
+    let at = 0;
+    g.userData.lods = lists.map((l) => { const r = [at, l.length]; at += l.length; return r; });
+    g.setDrawRange(0, lists[0].length);
+}
+function smoothNoise(x, y, z) {
+    const X = Math.floor(x), Y = Math.floor(y), Z = Math.floor(z), e = (t) => t * t * (3 - 2 * t), u = e(x - X), v = e(y - Y), w = e(z - Z);
+    const h = (i, j, k) => { const s = Math.sin((X + i) * 127.1 + (Y + j) * 311.7 + (Z + k) * 74.7) * 43758.5453; return s - Math.floor(s); };
+    const m = (a, b, t) => a + (b - a) * t;
+    return m(m(m(h(0, 0, 0), h(1, 0, 0), u), m(h(0, 1, 0), h(1, 1, 0), u), v), m(m(h(0, 0, 1), h(1, 0, 1), u), m(h(0, 1, 1), h(1, 1, 1), u), v), w);
+}
+// the wood seen from further off: without its hair-thin twigs, then without thin ones too
+// (the leaves hide them, and each sprig group carries a twig of its own)
+function barkLods(g) {
+    const P = g.attributes.position, I = Array.from(g.index.array), thick = [], thicker = [], a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3();
+    for (let i = 0; i < I.length; i += 3) {
+        a.fromBufferAttribute(P, I[i]); b.fromBufferAttribute(P, I[i + 1]); c.fromBufferAttribute(P, I[i + 2]);
+        const w = Math.min(a.distanceTo(b), b.distanceTo(c), c.distanceTo(a));
+        if (w > 0.7) thick.push(I[i], I[i + 1], I[i + 2]);
+        if (w > 1.1) thicker.push(I[i], I[i + 1], I[i + 2]);
+    }
+    setLods(g, [I, thick, thicker]);
+    g.userData.wood = true;
+    // slow changes of colour and bark pattern along the wood (barkMaterial)
+    const slow = new Float32Array(P.count * 2);
+    for (let i = 0; i < P.count; i++) {
+        a.fromBufferAttribute(P, i);
+        slow[i * 2] = smoothNoise(a.x * 0.16, a.y * 0.16, a.z * 0.16);
+        slow[i * 2 + 1] = smoothNoise(a.x * 0.035 + 3, a.y * 0.035 + 3, a.z * 0.035 + 3);
+    }
+    g.setAttribute("aSlow", new THREE.BufferAttribute(slow, 2));
+}
 function leafCards(geo, seed) {
     const rand = mulberry32(seed);
     const P = geo.attributes.position, U = geo.attributes.uv, N = geo.attributes.normal, n = P.count;
@@ -73,50 +109,69 @@ function leafCards(geo, seed) {
     const names = Object.keys(geo.attributes);
     const out = Object.fromEntries(names.map((k) => [k, []]));
     const stem = [], phase = [], idx = [];
-    const p = new THREE.Vector3(), q = new THREE.Vector3(), s = new THREE.Vector3(), d = new THREE.Vector3(), c = new THREE.Vector3();
-    const rot = new THREE.Quaternion(), Y = new THREE.Vector3(0, 1, 0);
-    // copy a card with its vertices moved about the stem: scaled by sc, turned by rq, stem moved to ns
-    const emit = (card, st, sc, rq, ns) => {
-        const base = out.position.length / 3, map = new Map(), ph = rand();
-        card.v.forEach((i, j) => {
-            map.set(i, base + j);
-            for (const k of names) {
-                const A = geo.attributes[k];
-                if (k === "position") {
-                    p.fromBufferAttribute(A, i).sub(st).multiplyScalar(sc).applyQuaternion(rq).add(ns);
-                    out[k].push(p.x, p.y, p.z);
-                } else if (k === "normal") {
-                    p.fromBufferAttribute(A, i).applyQuaternion(rq);
-                    out[k].push(p.x, p.y, p.z);
-                } else for (let e = 0; e < A.itemSize; e++) out[k].push(A.getComponent(i, e));
-            }
-            stem.push(ns.x, ns.y, ns.z);
-            phase.push(ph);
-        });
-        for (const i of card.t) idx.push(map.get(i));
+    const V3 = () => new THREE.Vector3();
+    const p = V3(), s = V3(), d = V3(), c = V3(), n0 = V3(), a = V3(), b = V3(), h = V3(), f = V3(), x = V3(), at = V3(), nn = V3(), p0 = V3();
+    const col = [0, 0, 0], C = geo.attributes.color, G = geo.attributes.glow;
+    // one picture: stem at o, reaching along up, facing face; cell (cx, row) of tex/sprigs.png,
+    // the part between u0 and u1 of it
+    const far = [], dist = [];
+    const put = (o, up, face, size, cx, row, u0, u1, tint, glow, soft, to = idx) => {
+        x.crossVectors(up, face).normalize();
+        nn.copy(face).multiplyScalar(1 - soft).addScaledVector(n0, soft).normalize();
+        const base = out.position.length / 3, ph = rand();
+        for (const [u, v] of [[u0, 0], [u1, 0], [u1, 1], [u0, 1]]) {
+            p.copy(o).addScaledVector(x, (u - 0.5) * size).addScaledVector(up, v * size);
+            out.position.push(p.x, p.y, p.z);
+            out.normal.push(nn.x, nn.y, nn.z);
+            out.uv.push((cx + u) / 4, (row + 0.996 - v * 0.99) / 2);
+            for (let e = 0; e < C.itemSize; e++) out.color.push(e < 3 ? tint[e] : 1);
+            out.glow.push(glow);
+            stem.push(o.x, o.y, o.z);
+            phase.push(to === idx ? ph : ph + 1);   // (+1 marks the far sprigs, see blossoms.js)
+        }
+        to.push(base, base + 1, base + 2, base, base + 2, base + 3);
     };
-    const none = new THREE.Quaternion();
     for (const card of cards.values()) {
-        // the stem: the edge of the card nearest the middle of the atlas (the bottom of a
-        // twig cell, the top of a hanging curtain)
-        let best = 1, vs = 0;
-        for (const i of card.v) { best = Math.min(best, Math.abs(U.getY(i) - 0.5)); vs += U.getY(i); }
-        s.set(0, 0, 0); c.set(0, 0, 0);
-        let ns = 0;
+        // the stem: the edge of the card nearest the middle of the atlas (the bottom of a twig cell)
+        let best = 1, vs = 0, us = 0, glow = 0, ns = 0;
+        for (const i of card.v) { best = Math.min(best, Math.abs(U.getY(i) - 0.5)); vs += U.getY(i); us += U.getX(i); glow += G.getX(i); }
+        const k = card.v.length;
+        if (vs / k > 0.5) continue;   // a filament curtain
+        s.set(0, 0, 0); c.set(0, 0, 0); n0.set(0, 0, 0); col.fill(0);
         for (const i of card.v) {
             c.add(p.fromBufferAttribute(P, i));
             if (Math.abs(U.getY(i) - 0.5) < best + 0.004) { s.add(p); ns++; }
+            n0.add(p.fromBufferAttribute(N, i));
+            for (let e = 0; e < 3; e++) col[e] += C.getComponent(i, e) / k;
         }
-        s.multiplyScalar(1 / ns);
-        c.multiplyScalar(1 / card.v.length);
-        if (vs / card.v.length > 0.5) continue;   // a filament curtain: dropped
+        s.multiplyScalar(1 / ns); c.multiplyScalar(1 / k); n0.normalize();
         d.copy(c).sub(s);
-        const L = d.length() * 2;
-        emit(card, s, 0.6 + rand() * 0.12, none, s);
-        // the second card: further out along the twig, turned aside about the vertical
-        rot.setFromAxisAngle(Y, (rand() < 0.5 ? -1 : 1) * (0.5 + rand() * 0.8));
-        q.copy(s).addScaledVector(d.normalize(), L * (0.3 + rand() * 0.15));
-        emit(card, s, 0.58 + rand() * 0.12, rot, q.clone());
+        const L = d.length() * 2, narrow = us / k > 0.5;
+        d.normalize();
+        a.set(rand() - 0.5, rand() - 0.5, rand() - 0.5).cross(d).normalize(); b.crossVectors(d, a);
+        put(s, d, f.copy(a), L * 0.92, 3, 1, 0.37, 0.63, [0.95, 0.72, 0.52], 0, 0.3);
+        const turn0 = rand() * 6.28;
+        for (let i = 0; i < SPRIGS; i++) {
+            const t = 0.2 + 0.72 * (i / (SPRIGS - 1)), last = i === SPRIGS - 1, ang = turn0 + i * 2.4 + (rand() - 0.5) * 0.7;
+            at.copy(s).addScaledVector(d, L * t);
+            h.copy(a).multiplyScalar(Math.cos(ang)).addScaledVector(b, Math.sin(ang));   // out from the twig
+            h.multiplyScalar(last ? 0.25 : 1.05 - 0.5 * t).addScaledVector(d, 0.35 + 0.5 * t);
+            h.y += narrow ? -0.4 : 0.22;
+            h.normalize();
+            // broadly facing out of the crown, but each its own way
+            f.set(rand() - 0.5, rand() - 0.5, rand() - 0.5).multiplyScalar(1.9).add(n0);
+            f.addScaledVector(h, -f.dot(h));
+            if (f.lengthSq() < 0.02) f.crossVectors(h, a);
+            f.normalize();
+            // older leaves near the wood are darker, fresh tips lighter and a little yellower
+            const br = (0.78 + 0.3 * t) * (0.86 + rand() * 0.28), w = (rand() - 0.4) * 0.14 + 0.05 * t;
+            const size = L * (narrow ? 0.5 : 0.47) * (0.85 + rand() * 0.35), cell = Math.floor(rand() * (narrow ? 3 : 4)), tint = [col[0] * br * (1 + w), col[1] * br, col[2] * br * (1 - w)];
+            put(at, h, f, size, cell, narrow ? 1 : 0, 0.12, 0.88, tint, glow / k, 0.55);
+            // seen from far off: every other sprig, in the same place but larger
+            if (i % 2) put(at, h, f, size * 1.36, cell, narrow ? 1 : 0, 0.12, 0.88, tint, glow / k, 0.55, far);
+            // and from very far: one big sprig for the whole branch
+            if (i === 2) put(p0.copy(s).addScaledVector(d, L * 0.08), d, f.copy(n0).addScaledVector(d, -n0.dot(d)).normalize(), L * 0.98, cell, narrow ? 1 : 0, 0.08, 0.92, tint, glow / k, 0.55, dist);
+        }
     }
     const g = new THREE.BufferGeometry();
     for (const k of names) {
@@ -125,12 +180,15 @@ function leafCards(geo, seed) {
     }
     g.setAttribute("aStem", new THREE.Float32BufferAttribute(stem, 3));
     g.setAttribute("aPhase", new THREE.Float32BufferAttribute(phase, 1));
-    g.setIndex(idx);
+    setLods(g, [idx, far, dist]);
     g.computeBoundingSphere();
     return g;
 }
 
+let ENTITIES = [];   // every island, for islandPalette
+
 export async function buildIslands(scene, entities, onProgress) {
+    ENTITIES = entities;
     const mat = glowMaterial({ roughness: 0.95 }, null, true, true);
     const meshes = new Array(entities.length);
     const results = new Array(entities.length);
@@ -171,6 +229,39 @@ export async function buildIslands(scene, entities, onProgress) {
         }
     });
 
+    // Painted shade under the trees. Nothing casts real shadows on the islands (far too
+    // dear for this many trees), so the ground under each crown is darkened once, here,
+    // in the island's own colours: it costs nothing while flying, and it is what roots a
+    // tree to the ground instead of leaving it standing on an evenly lit lawn.
+    const shadeUnderTrees = (r, trees, small) => {
+        if (!trees || !trees.length) return;
+        const G = 48, grid = new Map();
+        for (let i = 0; i < trees.length; i += 5) {
+            const k = Math.floor(trees[i] / G) + "," + Math.floor(trees[i + 2] / G);
+            if (!grid.has(k)) grid.set(k, []);
+            grid.get(k).push(i);
+        }
+        const P = r.position, N = r.normal, C = r.color;
+        for (let v = 0; v < P.length / 3; v++) {
+            if (N[v * 3 + 1] < 0.35) continue;
+            const x = P[v * 3], y = P[v * 3 + 1], z = P[v * 3 + 2];
+            const gx = Math.floor(x / G), gz = Math.floor(z / G);
+            let dark = 0;
+            for (let a = gx - 1; a <= gx + 1; a++) for (let b = gz - 1; b <= gz + 1; b++) {
+                const list = grid.get(a + "," + b);
+                if (!list) continue;
+                for (const i of list) {
+                    if (Math.abs(trees[i + 1] - y) > 45) continue;
+                    const R = 34 * trees[i + 3] * (small ? 0.7 : 1), d = Math.hypot(trees[i] - x, trees[i + 2] - z);
+                    if (d < R) { const f = 1 - d / R; dark += f * f * (3 - 2 * f) * 0.6; }
+                }
+            }
+            if (!dark) continue;
+            const k = 1 - Math.min(0.62, dark);
+            // a touch cooler as well as darker, like shade under an open sky
+            C[v * 3] *= k * 0.94; C[v * 3 + 1] *= k * 0.98; C[v * 3 + 2] *= k * 1.04;
+        }
+    };
     const toGeo = (r) => {
         const geo = new THREE.BufferGeometry();
         geo.setAttribute("position", new THREE.BufferAttribute(r.position, 3));
@@ -184,9 +275,13 @@ export async function buildIslands(scene, entities, onProgress) {
     const [treeKit, rockKit] = await Promise.all([loadTreeModels(), loadRockModels()]);
     const veg = new Vegetation(scene, treeKit);
     veg.rocks = rockKit ? new Rocks(scene, rockKit, mat) : null;
+    const falls = new Waterfalls(scene, entities);
+    if (veg.rocks) veg.rocks.falls = falls;
     const farGeos = new Array(entities.length);
     for (let i = 0; i < entities.length; i++) {
         const e = entities[i], r = results[i];
+        shadeUnderTrees(r, r.trees, e.small);
+        if (coarse[i] && coarse[i].index.length > 0) shadeUnderTrees(coarse[i], r.trees, e.small);
         const m = new THREE.Mesh(toGeo(r), mat);
         const lo = coarse[i] && coarse[i].index.length > 0 ? new THREE.Mesh(toGeo(coarse[i]), mat) : null;
         // switch to the coarse copy once the island is small on screen
@@ -206,8 +301,63 @@ export async function buildIslands(scene, entities, onProgress) {
     }
     veg.finish();
     veg.ground?.finish();
-    const falls = new Waterfalls(scene, entities);
     return { meshes, farGeos, veg, falls };
+}
+
+// ---------------------------------------------------------------------------------
+// Detailed copies only where the camera is. An island's vines (or rocks) are all drawn
+// as light far copies in a few instanced meshes; the island is also cut into cells, and
+// a cell near the camera gets detailed copies of just its own things, while their far
+// copies are shrunk to nothing. (Before, coming near an island switched every vine and
+// rock on it to full detail at once: millions of triangles, most of them out of sight.)
+class NearSwap {
+    constructor(scene, size) {
+        this.scene = scene;
+        this.size = size;
+        this.cells = [];
+    }
+
+    // items: [{ m: Matrix4, c: Color or null }] in the same order as the instances of the
+    // far meshes lo; hi: [[geometry, material], ...] to build for a cell near the camera
+    add(items, lo, hi) {
+        const S = this.size, map = new Map(), p = new THREE.Vector3();
+        items.forEach((it, i) => {
+            p.setFromMatrixPosition(it.m);
+            const k = Math.floor(p.x / S) + "," + Math.floor(p.y / S) + "," + Math.floor(p.z / S);
+            let c = map.get(k);
+            if (!c) map.set(k, (c = { items: [], idx: [], center: new THREE.Vector3(), r: 0, on: false, meshes: null, lo, hi }));
+            c.items.push(it); c.idx.push(i); c.center.add(p);
+        });
+        for (const c of map.values()) {
+            c.center.multiplyScalar(1 / c.items.length);
+            for (const it of c.items) c.r = Math.max(c.r, c.center.distanceTo(p.setFromMatrixPosition(it.m)));
+            this.cells.push(c);
+        }
+    }
+
+    update(cam, range) {
+        let built = 0;
+        for (const c of this.cells) {
+            const want = c.lo[0].visible && c.center.distanceTo(cam) - c.r < range * (c.on ? 1.15 : 1);
+            if (want === c.on) continue;
+            if (want && !c.meshes) {
+                if (built++ >= 4) continue;      // a few new cells a frame, so nothing stalls
+                c.meshes = c.hi.map(([geo, mat]) => {
+                    const im = new THREE.InstancedMesh(geo, mat, c.items.length);
+                    c.items.forEach((it, j) => { im.setMatrixAt(j, it.m); if (it.c) im.setColorAt(j, it.c); });
+                    im.computeBoundingSphere();
+                    this.scene.add(im);
+                    return im;
+                });
+            }
+            c.on = want;
+            for (const m of c.meshes) m.visible = want;
+            for (const im of c.lo) {
+                c.idx.forEach((i, j) => im.setMatrixAt(i, want ? ZERO : c.items[j].m));
+                im.instanceMatrix.needsUpdate = true;
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------
@@ -310,33 +460,50 @@ const BROADLEAF_TINTS = [
     [[0.55, 0.66, 0.32], 1.5], [[1.4, 0.88, 0.26], 0.6], [[1.35, 0.5, 0.26], 0.4], [[0.95, 0.92, 0.88], 0.45],
 ];
 const CONIFER_TINTS = [[[0.38, 0.56, 0.52], 3], [[0.3, 0.44, 0.38], 2], [[0.55, 0.66, 0.5], 1], [[0.46, 0.56, 0.66], 0.8]];
-// the otherworldly kit (tex/alien.png is pale, so these set each species' hue):
-// canopy 1 Parasol, 2 Veilwillow, 3 Cloudpad; spire 1 Corkscrew, 2 Lantern fir, 3 Bellcap
-const KIT_TINTS = {
-    canopy: [
-        [[[1.3, 0.55, 0.5], 2], [[1.35, 0.9, 0.45], 2], [[0.7, 1.08, 0.95], 2], [[1.05, 0.72, 1.25], 1], [[0.62, 1.0, 0.72], 1.5]],
-        [[[0.82, 1.06, 1.22], 3], [[1.12, 0.82, 1.28], 2], [[0.72, 1.18, 1.0], 1.5], [[1.22, 0.98, 0.8], 0.7]],
-        [[[1.28, 0.8, 0.95], 2], [[0.95, 1.18, 0.8], 2], [[1.32, 1.1, 0.6], 1.5], [[0.82, 0.92, 1.28], 1]],
-    ],
-    spire: [
-        [[[1.0, 1.0, 1.0], 2], [[0.75, 1.15, 1.22], 2], [[1.28, 0.85, 0.8], 1.5], [[1.12, 1.1, 0.7], 1]],
-        [[[0.7, 1.12, 1.02], 2], [[0.85, 0.96, 1.28], 2], [[0.62, 1.04, 0.72], 1.5], [[1.22, 0.9, 1.12], 1]],
-        [[[1.0, 1.0, 1.12], 2], [[1.16, 0.86, 1.22], 2], [[0.8, 1.12, 1.22], 2], [[1.28, 1.06, 0.75], 1]],
-    ],
+// The Blender kit's leaves (tex/alien.png) are nearly neutral, so these set their colour.
+// Each island has three of its own: a main colour, a companion and an accent, so islands
+// can be told apart from the air. Islets take the palette of the nearest big island.
+const ISLAND_PALETTES = {
+    heartspire: [[0.62, 0.98, 0.84], [0.72, 0.86, 1.22], [1.02, 0.82, 1.24]],     // jade, silver blue, lavender
+    hollowspine: [[0.34, 0.82, 0.86], [0.46, 0.56, 1.12], [0.86, 1.05, 0.95]],    // teal, dusk blue, pale mint
+    bellstone: [[1.3, 0.92, 0.34], [0.78, 0.84, 0.4], [1.32, 0.58, 0.28]],        // bell gold, olive, copper
+    verdance: [[0.62, 0.86, 0.26], [0.38, 0.62, 0.26], [1.06, 1.04, 0.36]],         // leaf green, deep green, lime
+    ascension: [[1.3, 0.72, 0.92], [1.28, 1.08, 0.94], [0.86, 0.62, 1.16]],       // rose, cream, violet
+    "twinreach-e": [[1.34, 0.72, 0.52], [1.3, 1.0, 0.62], [0.96, 0.46, 0.5]],     // coral, peach, wine
+    "twinreach-w": [[0.42, 0.72, 1.2], [0.52, 1.05, 1.1], [1.04, 1.08, 1.12]],    // clear blue, aqua, white
+    ironroot: [[1.06, 0.38, 0.24], [0.98, 0.66, 0.3], [0.52, 0.3, 0.42]],         // rust, ochre, plum
+    gullwing: [[0.72, 1.1, 1.16], [1.04, 1.1, 1.06], [0.5, 0.82, 0.76]],          // sea foam, white, sea green
+    lantern: [[0.5, 0.4, 1.08], [0.84, 0.46, 1.1], [0.36, 0.86, 0.98]],           // indigo, violet, lagoon
+    highperch: [[1.02, 1.08, 1.2], [1.24, 0.86, 1.0], [0.66, 0.84, 1.1]],         // frost, blossom, ice blue
 };
-function leafTint(ty, x, z, seed, rand, v = -1) {
-    const list = v >= 0 ? KIT_TINTS[ty ? "spire" : "canopy"][v % 3] : ty ? CONIFER_TINTS : BROADLEAF_TINTS;
-    const pick = (u) => {
-        let total = 0;
-        for (const [, w] of list) total += w;
-        let a = u * total;
-        for (const [c, w] of list) if ((a -= w) <= 0) return c;
-        return list[0][0];
-    };
+function islandPalette(e) {
+    if (ISLAND_PALETTES[e.id]) return ISLAND_PALETTES[e.id];
+    let best = "heartspire", bd = Infinity;
+    for (const o of ENTITIES) {
+        if (!ISLAND_PALETTES[o.id]) continue;
+        const d = Math.hypot(o.pos[0] - e.pos[0], o.pos[1] - e.pos[1], o.pos[2] - e.pos[2]) - o.r;
+        if (d < bd) { bd = d; best = o.id; }
+    }
+    return ISLAND_PALETTES[best];
+}
+function leafTint(ty, x, z, seed, rand, palette = null) {
     // a patch value that changes slowly across the island
     const patch = 0.5 + 0.5 * Math.sin(x * 0.006 + seed * 1.7) * Math.sin(z * 0.0071 - seed * 0.9);
-    const c = pick(rand() < 0.6 ? patch : rand());
+    // (mostly the patch's colour: from afar, single odd-coloured trees read as noise)
+    const u = rand() < 0.85 ? patch : rand();
     const b = 0.9 + rand() * 0.2;
+    if (palette) {
+        // the main colour covers most of the island, the companion fills the glades at one
+        // end of the patch pattern and the accent the few at the other
+        const c = palette[u < 0.62 ? (u < 0.24 ? 2 : 0) : 1];
+        const k = b * (ty ? 0.9 : 1);      // spires a shade deeper than the broad trees
+        return new THREE.Color(c[0] * k, c[1] * k, c[2] * k);
+    }
+    const list = ty ? CONIFER_TINTS : BROADLEAF_TINTS;
+    let total = 0;
+    for (const [, w] of list) total += w;
+    let a = u * total, c = list[0][0];
+    for (const [t, w] of list) if ((a -= w) <= 0) { c = t; break; }
     return new THREE.Color(c[0] * b, c[1] * b, c[2] * b);
 }
 
@@ -357,14 +524,13 @@ class Vegetation {
             this.leafMat.userData.windHeight = 100;
             // the near trees: smaller leaf cards that each move on their own stem
             let ls = 7;
-            for (const sp of ["canopy", "spire"]) for (const v of kit[sp]) { v.leaves = leafCards(v.leaves, 131 * ls++); dropCurtains(v.lo); }
-            this.leafHiMat = foliageMaterial(null, textures().alien, false, 1, true);
+            for (const sp of ["canopy", "spire"]) for (const v of kit[sp]) { v.leaves = leafCards(v.leaves, 131 * ls++); barkLods(v.bark); dropCurtains(v.lo); }
+            this.leafHiMat = foliageMaterial(null, textures().sprigs, false, 1, true, true);
             this.leafHiMat.userData.windHeight = 100;
-            this.leafHiMat.userData.cards = true;
-            // bark: the photo plus a normal map made from it (tools/make_bark_normal.py), so the
-            // plates and furrows catch the light
-            const bm = glowMaterial({ roughness: 0.9, map: textures().bark, normalMap: textures().barkN, normalScale: new THREE.Vector2(1.4, 1.4) });
+            this.leafHiMat.userData.cards = this.leafHiMat.userData.limbs = true;
+            const bm = barkMaterial();
             bm.userData.windHeight = 100;
+            bm.userData.limbs = true;
             this.barkMat = addWind(bm, 1, false);
             // flowers that burst open on the near trees as the dragon passes (blossoms.js)
             addBlossoms(kit);
@@ -373,6 +539,11 @@ class Vegetation {
         this.groups = [];
         this.hiRange = 600;      // set from the quality level
         this.groundRange = 300;  // ground cover (0: none)
+        this.vineHi = 500;       // detailed vines within this distance of the camera
+        this.hiTrees = 340;      // at most this many detailed trees at once (the nearest)
+        this.leafReach = 1;      // how far out trees keep their full leaves (1: all six sprigs to 160 m)
+        this.barkReach = 1;      // the same for their thin twigs
+        this.vineSwap = new NearSwap(scene, 200);
         this.ground = kit ? new Ground(scene) : null;
         this.CHUNK = 190;        // forest patch size for the near trees (small, so only close trees get full detail)
     }
@@ -382,6 +553,13 @@ class Vegetation {
         list.forEach((m, k) => im.setMatrixAt(k, m));
         if (colors) colors.forEach((c, k) => im.setColorAt(k, c));
         im.computeBoundingSphere();
+        const lods = geo.userData.lods;
+        // patches further off are drawn with fewer, larger sprigs and plainer wood
+        if (lods) im.onBeforeRender = (r, s, cam) => {
+            const b = im.boundingSphere, away = _camPos.setFromMatrixPosition(cam.matrixWorld).distanceTo(b.center) - b.radius * 0.5;
+            const k = geo.userData.wood ? this.barkReach : this.leafReach;
+            geo.setDrawRange(...lods[away > 480 * k ? 2 : away > 160 * k ? 1 : 0]);
+        };
         this.scene.add(im);
         return im;
     }
@@ -391,6 +569,7 @@ class Vegetation {
         const scaleFor = e.small ? 0.7 : 1;
         const m4 = new THREE.Matrix4(), q = new THREE.Quaternion(), s = new THREE.Vector3(), p = new THREE.Vector3();
         const rand = mulberry32((e.seed || 3) * 17);
+        const palette = this.kit ? islandPalette(e) : null;
         const tintRand = mulberry32((e.seed || 3) * 29);   // separate, so the forest layout doesn't change
         // sort trees by kind (0 canopy, 1 spire, 2 glow plant) and, with the kit, variant;
         // with the kit, canopy and spire trees are also gathered into forest patches
@@ -406,7 +585,7 @@ class Vegetation {
             const key = ty * 10 + Math.min(variants - 1, Math.floor(rand() * variants));
             if (!sets.has(key)) sets.set(key, []);
             const list = sets.get(key);
-            const tree = { m: m4.compose(p, q, s).clone(), key, index: list.length, c: ty < 2 ? leafTint(ty, trees[i], trees[i + 2], e.seed || 3, tintRand, this.kit ? key % 10 : -1) : null };
+            const tree = { m: m4.compose(p, q, s).clone(), key, index: list.length, c: ty < 2 ? leafTint(ty, trees[i], trees[i + 2], e.seed || 3, tintRand, palette) : null };
             list.push(tree);
             if (this.kit && ty < 2) {
                 const ck = Math.floor(trees[i] / this.CHUNK) + "," + Math.floor(trees[i + 1] / this.CHUNK) + "," + Math.floor(trees[i + 2] / this.CHUNK);
@@ -444,12 +623,13 @@ class Vegetation {
             s.setScalar(Math.max(0.35, len / this.geos.vines[vi].L));
             byVariant[vi].push(m4.compose(p, q, s).clone());
         }
-        group.vinesHi = []; group.vinesLo = [];
+        group.vinesLo = [];
         byVariant.forEach((list, vi) => {
             if (!list.length) return;
-            for (const [V, out] of [[this.geos.vines[vi], group.vinesHi], [this.geos.vinesLo[vi], group.vinesLo]]) {
-                for (const [geo, mat] of [[V.strand, this.vineMat], [V.leaves, this.vineLeafMat]]) out.push(this._instanced(geo, mat, list));
-            }
+            const V = this.geos.vines[vi], L = this.geos.vinesLo[vi];
+            const lo = [this._instanced(L.strand, this.vineMat, list), this._instanced(L.leaves, this.vineLeafMat, list)];
+            group.vinesLo.push(...lo);
+            this.vineSwap.add(list.map((m) => ({ m })), lo, [[V.strand, this.vineMat], [V.leaves, this.vineLeafMat]]);
         });
         this.groups.push(group);
     }
@@ -488,28 +668,28 @@ class Vegetation {
     }
 
     // Hide forests on far islands (they're sub-pixel there anyway); trees near the camera
-    // use the detailed Blender models; vines get a detailed version up close, a light one
-    // at middle distance, and none beyond that.
+    // use the detailed Blender models (the nearest patches first, up to hiTrees trees);
+    // vines get a detailed version up close, a light one at middle distance, and none
+    // beyond that.
     // Near-tree reach depends on where the patch is in view: well over twice as far straight
     // ahead (plus how far the dragon flies in a second and a half), the plain range off to
     // the side, and less behind the camera, where nothing is seen. So the swap to the detailed
     // trees happens far out in front instead of just as the dragon arrives, for about the
     // same number of detailed trees in all.
     update(cam, range, camera = null) {
-        const VINE_HI = 900, VINE_LO = Math.min(range, 4500);
+        const VINE_HI = this.vineHi, VINE_LO = Math.min(range, 4500);
         const HI = this.hiRange;
         const fwd = _fwd.set(0, 0, 0);
         if (camera) camera.getWorldDirection(fwd);
         const ahead = Math.min(shared.uDragonVel.value.length(), 400) * 1.5;
-        const builds = [];
+        const wanted = [];
         this.ground?.update(cam, this.groundRange);
         this.rocks?.update(cam, range);
         for (const g of this.groups) {
             const d = Math.hypot(g.e.pos[0] - cam.x, g.e.pos[1] - cam.y, g.e.pos[2] - cam.z) - (g.e.r || 500);
             const vis = d < range;
             for (const m of g.meshes) m.visible = vis;
-            for (const m of g.vinesHi) m.visible = d < VINE_HI;
-            for (const m of g.vinesLo) m.visible = d >= VINE_HI && d < VINE_LO;
+            for (const m of g.vinesLo) m.visible = d < VINE_LO;
             for (const c of g.chunks) {
                 const dist = c.center.distanceTo(cam), dc = dist - c.r;
                 let lim = HI;
@@ -522,15 +702,23 @@ class Vegetation {
                     lim = ca >= 0.35 ? HI * (1 + 1.3 * front) + ahead * front : HI * Math.max(0.6, 1 + (ca - 0.35) * 0.5);
                 }
                 // a little hysteresis so a patch on the boundary doesn't flip every frame
-                const want = vis && dc < lim * (c.hi ? 1.2 : 1);
-                if (want === c.hi) continue;
-                // patches never built yet are built a couple per frame, nearest first
-                if (want && !c.meshes) builds.push([dc, g, c]);
-                else this._setHi(g, c, want);
+                // (patches already detailed also sort a little nearer than they are)
+                if (vis && dc < lim * (c.hi ? 1.2 : 1)) wanted.push([c.hi ? dc * 0.85 - 20 : dc, g, c]);
+                else if (c.hi) this._setHi(g, c, false);
             }
         }
-        builds.sort((a, b) => a[0] - b[0]);
-        for (const [, g, c] of builds.slice(0, 2)) this._setHi(g, c, true);
+        // nearest patches first, until the limit on detailed trees is reached; patches
+        // never built yet are built a couple per frame
+        wanted.sort((a, b) => a[0] - b[0]);
+        let trees = 0, built = 0;
+        for (const [, g, c] of wanted) {
+            const ok = trees === 0 || trees + c.trees.length <= this.hiTrees;
+            if (ok) trees += c.trees.length;
+            if (ok === c.hi) continue;
+            if (ok && !c.meshes && built++ >= 2) continue;
+            this._setHi(g, c, ok);
+        }
+        this.vineSwap.update(cam, VINE_HI);
     }
 }
 const ZERO = new THREE.Matrix4().makeScale(0, 0, 0);
@@ -550,6 +738,13 @@ function groundMaterial(range) {
     m.onBeforeCompile = (sh, r) => {
         base.call(m, sh, r);
         sh.uniforms.uGroundRange = range;
+        // calmer greens, to match the grass they stand in (DETAIL_COLOR in gfx.js); petals keep their colour
+        sh.fragmentShader = sh.fragmentShader.replace("#include <color_fragment>", `#include <color_fragment>
+            {
+                float lum = dot(diffuseColor.rgb, vec3(0.2126, 0.7152, 0.0722));
+                float green = smoothstep(0.0, 0.06, diffuseColor.g - max(diffuseColor.r, diffuseColor.b));
+                diffuseColor.rgb = mix(diffuseColor.rgb, lum * vec3(0.72, 0.86, 0.5), green * 0.75);
+            }`);
         sh.vertexShader = sh.vertexShader
             .replace("#include <common>", "#include <common>\nattribute vec2 aCell;\nuniform float uGroundRange;")
             .replace("#include <uv_vertex>", "#include <uv_vertex>\n#ifdef USE_MAP\nvMapUv += aCell;\n#endif")
@@ -561,7 +756,9 @@ function groundMaterial(range) {
                 // flattened and flicked about by the dragon's air (skim low for a trail)
                 {
                     float ag;
-                    vec3 pw = dragonWake(gp + vec3(0.0, 2.0, 0.0), ag);
+                    float since;
+                    vec3 pw = dragonAir(gp + vec3(0.0, 2.0, 0.0), since, ag);
+                    pw = pw * springy(since, 5.0, 1.6) * 5.0 + vec3(sin(uTime * 11.0 + gp.x), -1.0, cos(uTime * 9.0 + gp.z)) * ag * 0.8;
                     mat3 gm = mat3(modelMatrix * instanceMatrix);
                     transformed += transpose(gm) * pw / max(dot(gm[0], gm[0]), 1e-4) * clamp(position.y, 0.0, 1.0) * 0.55;
                 }
@@ -570,7 +767,7 @@ function groundMaterial(range) {
             #include <project_vertex>`);
     };
     const key = m.customProgramCacheKey;
-    m.customProgramCacheKey = () => key() + "ground2";
+    m.customProgramCacheKey = () => key() + "ground4";
     return m;
 }
 
@@ -599,7 +796,7 @@ class Ground {
         const P = r.position, N = r.normal, C = r.color;
         const c = e.cell || 8, per = (c * c) / 45;
         const rand = mulberry32((e.seed || 5) * 131 + 9);
-        const map = new Map();
+        const map = new Map(), near = { edge: Infinity, level: 0 };
         const t = new THREE.Vector3(), b = new THREE.Vector3(), n = new THREE.Vector3();
         for (let v = 0; v < P.length / 3; v++) {
             const ny = N[v * 3 + 1];
@@ -614,11 +811,13 @@ class Ground {
             while (k--) {
                 const du = (rand() - 0.5) * c, dv = (rand() - 0.5) * c;
                 const x = P[v * 3] + t.x * du + b.x * dv, y = P[v * 3 + 1] + t.y * du + b.y * dv - 0.4, z = P[v * 3 + 2] + t.z * du + b.z * dv;
-                const q = rand();
-                const ty = meadow > 0.35 ? (q < 0.55 ? 2 : 0) : q < 0.55 ? 0 : q < 0.75 ? 1 : q < 0.9 ? 3 : 2;
+                bedAt(e, x, z, near);
+                if (near.edge < 0.5) continue;
+                const q = rand(), bank = near.edge < 9;
+                const ty = bank ? (q < 0.6 ? 1 : 0) : meadow > 0.35 ? (q < 0.55 ? 2 : 0) : q < 0.55 ? 0 : q < 0.75 ? 1 : q < 0.9 ? 3 : 2;
                 const key = Math.floor(x / this.CHUNK) + "," + Math.floor(z / this.CHUNK);
                 if (!map.has(key)) map.set(key, []);
-                map.get(key).push(x + e.pos[0], y + e.pos[1], z + e.pos[2], ty, 0.7 + rand() * 0.6, rand() * 6.283);
+                map.get(key).push(x + e.pos[0], y + e.pos[1], z + e.pos[2], ty, (0.7 + rand() * 0.6) * (bank ? 1.25 : 1), rand() * 6.283);
             }
         }
         for (const list of map.values()) {
@@ -677,8 +876,9 @@ class Ground {
 
 // ---------------------------------------------------------------------------------
 // Rocks from the Blender rock kit (tools/blender/build_rocks.py): mossy boulders half
-// sunk into the island tops and shards hanging from the undersides. They share the island material, so the cliff detail, strata and
-// moss carry straight across. Detailed copies near the camera, light ones further out.
+// sunk into the island tops, shards hanging from the undersides, and panels of broken
+// stone set into the cliff faces. They share the island material, so the cliff detail,
+// strata and moss carry straight across. Detailed copies near the camera, light ones further out.
 
 async function loadRockModels() {
     if (new URLSearchParams(location.search).get("trees") === "classic") return null;
@@ -718,7 +918,9 @@ class Rocks {
         const key = this.shadeMat.customProgramCacheKey;
         this.shadeMat.customProgramCacheKey = () => key() + "shaded";
         this.groups = [];
-        this.hiRange = 700;
+        this.cragRange = 2500;    // cliff panels within this distance of the island
+        this.hiRange = 500;       // detailed rocks within this distance of the camera
+        this.swap = new NearSwap(scene, 250);
     }
 
     add(e, r) {
@@ -738,6 +940,7 @@ class Rocks {
             if (grey) return new THREE.Color(0.8, 0.8, 0.8);    // the ground there is grass, not rock
             return new THREE.Color(Math.min(1.6, cr / BASE[0]), Math.min(1.6, cg / BASE[1]), Math.min(1.6, cb / BASE[2]));
         };
+        const near = { edge: Infinity, level: 0 };
         for (let v = 0; v < P.length / 3; v++) {
             n.set(N[v * 3], N[v * 3 + 1], N[v * 3 + 2]);
             const x = P[v * 3], y = P[v * 3 + 1], z = P[v * 3 + 2];
@@ -746,6 +949,8 @@ class Rocks {
             const area = c * c;
             if (n.y > 0.75) {
                 if (rand() > (area / 2500) * clump * 2.5) continue;
+                bedAt(e, x, z, near);
+                if (near.edge < 6) continue;        // the water has stones of its own (_banks)
                 const sc = (4 + rand() * rand() * 14) * k;
                 // half sunk, leaning with the slope
                 p.set(x, y - sc * 0.3, z).add(O);
@@ -759,38 +964,135 @@ class Rocks {
                 p.set(x, y, z).addScaledVector(n, -sc * 0.5).add(O);
                 q.setFromUnitVectors(Y, DOWN.clone().lerp(n, 0.3).normalize()).multiply(q2.setFromAxisAngle(Y, rand() * 6.28));
                 s.set(sc * 1.3, sc * (1 + rand() * 0.6), sc * 1.3);
+                if (entitySDF(e, x - n.x * sc, y + sc * 0.8, z - n.z * sc) > 0) continue;      // a thin ledge: its root would stick out on top
                 lists.shard.push([m4.compose(p, q, s).clone(), tint(v, false)]);
             }
         }
-        const g = { e, hi: [], lo: [], state: -1 };
+        this._banks(e, lists, k);
+        this._crags(e, r, lists, tint);
+        const g = { e, lo: [] };
         for (const [name, list] of Object.entries(lists)) {
             if (!list.length || !this.kit[name]) continue;
-            for (const lvl of ["hi", "lo"]) {
-                const im = new THREE.InstancedMesh(this.kit[name][lvl], name === "shard" ? this.shadeMat : this.mat, list.length);
-                list.forEach(([m, col], j) => { im.setMatrixAt(j, m); im.setColorAt(j, col); });
-                im.computeBoundingSphere();
-                im.visible = false;
-                this.scene.add(im);
-                g[lvl].push(im);
-            }
+            const mat = name === "shard" ? this.shadeMat : this.mat;
+            const im = new THREE.InstancedMesh(this.kit[name].lo, mat, list.length);
+            list.forEach(([m, col], j) => { im.setMatrixAt(j, m); im.setColorAt(j, col); });
+            im.computeBoundingSphere();
+            im.visible = false;
+            im.userData.crag = name.startsWith("crag");
+            this.scene.add(im);
+            g.lo.push(im);
+            this.swap.add(list.map(([m, c]) => ({ m, c })), [im], [[this.kit[name].hi, mat]]);
         }
         this.groups.push(g);
+    }
+
+    // Stones along the water: a tumbled ring round each spring (heaped on one side, where
+    // the water wells out from under them), and a scatter down both banks of the stream,
+    // with a few standing in it.
+    _banks(e, lists, k) {
+        const W = e.water;
+        if (!W) return;
+        const rand = mulberry32((e.seed || 7) * 419 + 11);
+        const m4 = new THREE.Matrix4(), q = new THREE.Quaternion(), s = new THREE.Vector3(), p = new THREE.Vector3(), E = new THREE.Euler();
+        const grey = new THREE.Color(0.78, 0.78, 0.8), near = { edge: 0, level: 0 };
+        const put = (x, z, sc, sink) => {
+            const bed = bedAt(e, x, z, near);
+            if (bed === Infinity) return;
+            let y = bed + 4;
+            while (y > bed - 30 && entitySDF(e, x, y, z) > 0) y -= 1;      // the ground may lie below its limit
+            p.set(x + e.pos[0], y - sc * sink + e.pos[1], z + e.pos[2]);
+            q.setFromEuler(E.set((rand() - 0.5) * 0.5, rand() * 6.28, (rand() - 0.5) * 0.5));
+            s.set(sc * (0.8 + rand() * 0.5), sc * (0.6 + rand() * 0.5), sc * (0.8 + rand() * 0.5));
+            lists[rand() < 0.5 ? "boulder1" : "boulder2"].push([m4.compose(p, q, s).clone(), grey]);
+        };
+        for (const o of W.pools) {
+            const heap = rand() * 6.28, n = Math.round(10 + o.r * 0.45);
+            for (let i = 0; i < n; i++) {
+                const a = (i / n) * 6.28 + (rand() - 0.5) * 0.5, h = Math.max(0, Math.cos(a - heap)), R = poolRadius(o, a);
+                if (rand() > 0.55 + h) continue;
+                put(o.x + Math.cos(a) * (R + rand() * 4 * k), o.z + Math.sin(a) * (R + rand() * 4 * k), (2.5 + rand() * 4 + h * h * 9 * rand()) * k, 0.3);
+            }
+        }
+        for (const pts of W.streams) for (let i = 1; i < pts.length - 1; i++) {
+            const a = pts[i - 1], b = pts[i], L = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1, nx = -(b[1] - a[1]) / L, nz = (b[0] - a[0]) / L;
+            const steep = Math.min(1, (a[2] - b[2]) / L / 0.25);
+            for (const sd of [-1, 1]) if (rand() < 0.3 + 0.4 * steep) { const o = (b[3] + (rand() - 0.25) * 5 * k) * sd; put(b[0] + nx * o, b[1] + nz * o, (1.8 + rand() * rand() * 7) * k, 0.3); }
+            if (rand() < 0.12 + 0.3 * steep && b[3] > 4) { const o = (rand() - 0.5) * b[3] * 1.2; put(b[0] + nx * o, b[1] + nz * o, (W.depth * 0.9 + rand() * 2.5) * (e.small ? 0.8 : 1), 0.1); }
+        }
+    }
+
+    // Broken cliff faces: panels of cracked columns, ledges and blocks (crag1..4) laid over
+    // the steep sides, close enough to run together but with bare rock left in places.
+    // Their edges sink into the island, and they stand out only a few metres, because
+    // the dragon collides with the island underneath and not with them.
+    _crags(e, r, lists, tint) {
+        const kinds = ["crag1", "crag2", "crag3", "crag4"].filter((k) => this.kit[k]);
+        if (!kinds.length) return;
+        for (const k of kinds) lists[k] = [];
+        const P = r.position, N = r.normal, nv = P.length / 3;
+        const rand = mulberry32((e.seed || 7) * 613 + 5);
+        const steep = [];
+        for (let v = 0; v < nv; v++) if (Math.abs(N[v * 3 + 1]) < 0.5) steep.push(v);
+        for (let i = steep.length - 1; i > 0; i--) { const j = Math.floor(rand() * (i + 1)); [steep[i], steep[j]] = [steep[j], steep[i]]; }
+        const S = 60, grid = new Map(), key = (a, b, c) => a + "," + b + "," + c;
+        const O = new THREE.Vector3(...e.pos), n = new THREE.Vector3(), up = new THREE.Vector3(), right = new THREE.Vector3(), p = new THREE.Vector3(), m4 = new THREE.Matrix4();
+        const [s0, s1] = e.small ? [11, 11] : [24, 26];
+        const ab = new THREE.Vector3(), ap = new THREE.Vector3();
+        next: for (const v of steep) {
+            const x = P[v * 3], y = P[v * 3 + 1], z = P[v * 3 + 2];
+            if (r.color[v * 3 + 1] > r.color[v * 3] + 0.01) continue;      // mossy: the tint would turn the whole panel green
+            // bare stretches
+            if (Math.sin(x * 0.011 + (e.seed || 0)) * Math.sin(z * 0.012 + y * 0.01) > 0.62) continue;
+            const sc = s0 + rand() * s1;
+            const gx = Math.floor(x / S), gy = Math.floor(y / S), gz = Math.floor(z / S);
+            for (let a = -1; a <= 1; a++) for (let b = -1; b <= 1; b++) for (let c = -1; c <= 1; c++) {
+                for (const o of grid.get(key(gx + a, gy + b, gz + c)) || []) if (Math.hypot(o[0] - x, o[1] - y, o[2] - z) < (o[3] + sc) * 0.95) continue next;
+            }
+            // nothing that would narrow a tunnel
+            for (const h of e.holes || []) {
+                ab.set(h.b[0] - h.a[0], h.b[1] - h.a[1], h.b[2] - h.a[2]); ap.set(x - h.a[0], y - h.a[1], z - h.a[2]);
+                const t = Math.min(1, Math.max(0, ap.dot(ab) / ab.lengthSq()));
+                if (ap.addScaledVector(ab, -t).length() < h.r * 1.12 + 6) continue next;
+            }
+            // nor stand in a waterfall
+            for (const f of this.falls?.list || []) {
+                if (f.rising) continue;
+                const d = f.lip.y - (y + O.y), fx = x + O.x - f.lip.x, fz = z + O.z - f.lip.z;
+                if (d > -60 && d < 260 && Math.abs(fx * f.tangent.x + fz * f.tangent.z) < f.w * 0.8 + sc && Math.abs(fx * f.normal.x + fz * f.normal.z) < 70) continue next;
+            }
+            n.set(N[v * 3], N[v * 3 + 1] * 0.7, N[v * 3 + 2]).normalize();
+            right.set(0, 1, 0).cross(n).normalize().addScaledVector(up.set(0, 1, 0), (rand() - 0.5) * 0.3);
+            up.copy(n).cross(right).normalize(); right.copy(up).cross(n);
+            const deep = Math.min(sc * 0.62, 24);
+            // the face must be flat enough here for the panel to lie on: no edge in mid-air
+            for (const [a, b] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+                ap.set(x, y, z).addScaledVector(right, a * sc * 0.75).addScaledVector(up, b * sc * 0.75);
+                if (entitySDF(e, ap.x, ap.y, ap.z) > deep * 0.3) continue next;
+            }
+            const k = key(gx, gy, gz);
+            if (!grid.has(k)) grid.set(k, []);
+            grid.get(k).push([x, y, z, sc]);
+            p.set(x, y, z).add(O);
+            m4.makeBasis(right.clone().multiplyScalar(sc * (0.95 + rand() * 0.4)), up.clone().multiplyScalar(sc * (0.95 + rand() * 0.3)), n.clone().multiplyScalar(deep)).setPosition(p);
+            lists[kinds[Math.floor(rand() * kinds.length)]].push([m4.clone(), tint(v, false)]);
+        }
     }
 
     update(cam, range) {
         for (const g of this.groups) {
             const d = Math.hypot(g.e.pos[0] - cam.x, g.e.pos[1] - cam.y, g.e.pos[2] - cam.z) - (g.e.r || 500);
-            const st = d < this.hiRange ? 0 : d < Math.min(range, 7000) ? 1 : 2;
-            if (st === g.state) continue;
-            g.state = st;
-            for (const m of g.hi) m.visible = st === 0;
-            for (const m of g.lo) m.visible = st === 1;
+            const vis = d < Math.min(range, 7000);
+            for (const m of g.lo) m.visible = vis && (!m.userData.crag || d < this.cragRange);
         }
+        this.swap.update(cam, this.hiRange);
     }
 }
 
 // ---------------------------------------------------------------------------------
-// Waterfalls: ribbons that pour off the rims and dissolve into mist far below.
+// Waterfalls: a brook runs to the rim, follows the rock over the edge, leaps clear, arcs
+// and spreads as it falls, and dissolves into drifting mist far below. Each fall is a
+// broad curtain (curved across, so it has body from the side) with thinner strands of
+// its own beside it.
 
 export class Waterfalls {
     constructor(scene, entities) {
@@ -799,73 +1101,90 @@ export class Waterfalls {
         this.mat = new THREE.ShaderMaterial({
             uniforms: this.u, transparent: true, depthWrite: false, side: THREE.DoubleSide, fog: false,
             vertexShader: `
-                attribute float aLen; varying vec2 vUv; varying float vLen; varying float vDist; varying float vDir;
-                attribute float aDir;
-                void main(){ vUv = uv; vLen = aLen; vDir = aDir; vec4 mv = modelViewMatrix * vec4(position,1.); vDist = length(mv.xyz); gl_Position = projectionMatrix * mv; }`,
+                // aDrop: metres along the water, 0 at the lip, negative on the brook above it
+                attribute float aLen, aDrop, aDir, aSeed; attribute vec3 aTan; uniform float uTime;
+                varying vec2 vUv; varying float vLen, vDist, vDir, vDrop, vSeed;
+                void main(){
+                    vUv = uv; vLen = aLen; vDir = aDir; vDrop = aDrop; vSeed = aSeed;
+                    // the lower fall swings slowly on the wind
+                    float k = smoothstep(60.0, 1100.0, aDrop) * step(0.0, aDir);
+                    vec3 p = position + aTan * k * (sin(uTime * 0.31 + aSeed * 6.0 - aDrop * 0.005) * 16.0 + sin(uTime * 0.83 + aSeed * 11.0 - aDrop * 0.016) * 5.0);
+                    vec4 mv = modelViewMatrix * vec4(p, 1.); vDist = length(mv.xyz); gl_Position = projectionMatrix * mv; }`,
             fragmentShader: `
                 uniform float uTime, uGlow; uniform vec3 uSunColor, uHaze, uSunDir;
-                varying vec2 vUv; varying float vLen; varying float vDist; varying float vDir;
+                varying vec2 vUv; varying float vLen, vDist, vDir, vDrop, vSeed;
                 float h(vec2 p){ return fract(sin(dot(p, vec2(12.9898,78.233)))*43758.5453); }
                 float n(vec2 p){ vec2 i=floor(p), f=fract(p); f=f*f*(3.-2.*f); return mix(mix(h(i),h(i+vec2(1,0)),f.x), mix(h(i+vec2(0,1)),h(i+vec2(1,1)),f.x), f.y); }
                 void main(){
-                    float along = vUv.y * vLen;           // metres from the lip
-                    float x = vUv.x;
+                    float drop = max(vDrop, 0.0), t = vUv.y;
                     // water accelerates as it falls, so the streaks stretch: distance grows with
                     // the square of time, so time-from-the-lip goes with its square root
-                    float ft = sqrt(max(along, 0.0)) * 0.9;
-                    float flow = (vDir > 0.0 ? ft : along * 0.035) - uTime * 1.6 * vDir;
-                    float s = n(vec2(x * 18., flow)) * 0.5 + n(vec2(x * 47., flow * 1.7 + 3.)) * 0.3 + n(vec2(x * 110., flow * 3.1 + 7.)) * 0.2;
-                    // the sheet is solid at the lip and tears into strands and spray lower down
-                    float tear = smoothstep(0.02, 0.55, vUv.y);
-                    float rag = n(vec2(x * 9., ft * 0.6 - uTime * 0.5)) * 0.12;
-                    float edge = smoothstep(0.0, 0.16 + rag + tear * 0.12, x) * smoothstep(1.0, 0.84 - rag - tear * 0.12, x);
-                    float fade = 1.0 - smoothstep(0.35, 1.0, vUv.y);
-                    float a = smoothstep(0.3 + 0.28 * tear, 0.78, s);
-                    a = max(a, (1.0 - smoothstep(0.0, 0.07, vUv.y)) * 0.85);       // glassy lip
-                    a = max(a, 0.18 * (1.0 - tear)) * edge * fade;
+                    float ft = vDir > 0.0 ? (vDrop < 0.0 ? vDrop * 0.09 : sqrt(drop + 25.0) * 0.9 - 4.5) : t * vLen * 0.035;
+                    float flow = ft - uTime * 1.6 * vDir + vSeed * 40.0;
+                    // threads of water wander across the sheet and cross each other
+                    float x = vUv.x + (n(vec2(vUv.x * 4.0 + vSeed * 9.0, flow * 0.35)) - 0.5) * 0.16 * smoothstep(0.0, 200.0, drop);
+                    float s = n(vec2(x * 14., flow)) * 0.45 + n(vec2(x * 37., flow * 1.7 + 3.)) * 0.33 + n(vec2(x * 90., flow * 3.1 + 7.)) * 0.22;
+                    // solid at the lip, then torn into plumes, then only mist
+                    float tear = vDir > 0.0 ? smoothstep(20.0, 420.0, drop) : smoothstep(0.02, 0.55, t);
+                    float mist = vDir > 0.0 ? smoothstep(0.25, 0.7, t) : smoothstep(0.5, 1.0, t);
+                    // plumes: heavier bursts that travel down the fall
+                    float plume = n(vec2(x * 3.0 + vSeed * 5.0, flow * 0.55));
+                    float ragL = n(vec2(vSeed * 7.0, flow * 0.5)), ragR = n(vec2(vSeed * 7.0 + 31.0, flow * 0.5));
+                    float soft = 0.1 + 0.2 * tear + 0.2 * mist + 0.25 * smoothstep(5.0, -15.0, vDrop) * step(0.0, vDir);
+                    float edge = smoothstep(0.0, soft, vUv.x - 0.14 * tear * ragL) * smoothstep(0.0, soft, 1.0 - vUv.x - 0.14 * tear * ragR);
+                    float a = smoothstep(0.3 + 0.14 * tear - 0.18 * (plume - 0.4), 0.78, s);
+                    a = max(a, 0.4 - 0.26 * tear);
+                    if (vDir > 0.0) a = max(a, (1.0 - smoothstep(0.0, 45.0, drop)) * 0.85);       // glassy lip
+                    // the streaks melt into soft billows, and the billows thin away
+                    float billow = n(vec2(vUv.x * 3.0 + vSeed * 3.0, flow * 0.4)) * 0.6 + n(vec2(vUv.x * 7.0, flow * 0.9 + 5.0)) * 0.4;
+                    a = mix(a, (0.15 + smoothstep(0.15, 0.7, billow) * 0.7), mist);
+                    a *= edge * (1.0 - smoothstep(0.62, 1.0, t)) * smoothstep(0.0, 0.03, t);
                     // deep green-blue where it's thick, white foam on the fast streaks
-                    float foam = smoothstep(0.55, 0.92, s) + (1.0 - smoothstep(0.0, 0.05, vUv.y)) * 0.6;
-                    vec3 col = mix(vec3(0.32, 0.52, 0.6), vec3(1.0), clamp(foam, 0.0, 1.0));
+                    float foam = smoothstep(0.5, 0.85, s) + tear * 0.25 + mist * 0.6;
+                    if (vDir > 0.0) foam += smoothstep(0.0, 12.0, vDrop) * (1.0 - smoothstep(12.0, 60.0, drop)) * 0.5;
+                    vec3 col = mix(vec3(0.3, 0.5, 0.57), vec3(1.0), clamp(foam, 0.0, 1.0));
                     float sunUp = clamp(uSunDir.y * 3.0 + 0.3, 0.0, 1.0);
                     col *= 0.5 + 0.5 * uSunColor;
                     // sun glints sparkling down the sheet
                     vec2 gc = vec2(x * 160., flow * 26.);
-                    float glint = step(0.992, h(floor(gc))) * smoothstep(0.5, 0.0, length(fract(gc) - 0.5)) * sunUp;
+                    float glint = step(0.992, h(floor(gc))) * smoothstep(0.5, 0.0, length(fract(gc) - 0.5)) * sunUp * (1.0 - mist);
                     col += uSunColor * glint * 3.0;
                     col += vec3(0.3, 0.9, 1.0) * uGlow * 0.3 * s;
                     col = mix(col, uHaze, clamp(1.0 - exp(-vDist * 0.00008), 0., 1.));
-                    gl_FragColor = vec4(col, a * 0.88);
+                    gl_FragColor = vec4(col, a * 0.9);
                     ${SHADER_END}
                 }`,
         });
-        const rand = mulberry32(2024);
         for (const e of entities) {
             if (e.kind !== "island") continue;
-            for (const ang of e.falls || []) {
-                const f = this._place(e, ang, rand);
-                if (f) this.list.push(f);
-            }
+            this._place(e);
             if (e.risingFall) this._rising(e);
         }
         this.mesh = this._build(scene);
+        this.streams = this._buildStreams(scene, entities);
         this.spray = this._buildSpray(scene);
     }
+
+    // the falls proper: one per place where water leaves an island (not their strands)
+    get mains() { return this.list.filter((f) => !f.rising && !f.strand); }
 
     // Spray: droplets peel off each falling sheet and drift outward as they fall,
     // growing into mist. Animated entirely in the vertex shader.
     _buildSpray(scene) {
-        const PER = 260;
-        const falls = this.list.filter((f) => !f.rising);
+        // the first PUFFS of each fall are big soft billows of mist around its lower half,
+        // the rest are droplets
+        const PER = 260, PUFFS = 46;
+        const falls = this.mains;
         const n = falls.length * PER;
         const lip = new Float32Array(n * 3), frame = new Float32Array(n * 4), seed = new Float32Array(n * 4);
         const rand = mulberry32(77);
         falls.forEach((f, fi) => {
-            const L = f.pts[3];
+            const L = f.lip;
             for (let k = 0; k < PER; k++) {
                 const i = fi * PER + k;
                 lip.set([L.x, L.y, L.z], i * 3);
-                frame.set([f.normal.x, f.normal.z, f.w, f.len], i * 4);
-                seed.set([rand(), rand(), rand(), rand()], i * 4);
+                frame.set([f.normal.x, f.normal.z, f.w, f.drop], i * 4);
+                seed.set([rand(), rand(), rand(), rand() + (k < PUFFS ? 2 : 0)], i * 4);
             }
         });
         const g = new THREE.BufferGeometry();
@@ -879,19 +1198,25 @@ export class Waterfalls {
             vertexShader: `
                 attribute vec4 aFrame, aSeed; uniform float uTime, uPx; varying float vA; varying float vDist;
                 void main(){
-                    float life = fract(aSeed.x + uTime * (0.05 + 0.04 * aSeed.y));
-                    float fall = life * life * aFrame.w * 0.55;           // accelerating
+                    float puff = step(1.5, aSeed.w), sw = aSeed.w - puff * 2.0;
+                    float life = fract(aSeed.x + uTime * mix(0.05 + 0.04 * aSeed.y, 0.018 + 0.012 * aSeed.y, puff));
+                    float fall = mix(life * life * 0.55, 0.3 + life * 0.55, puff) * aFrame.w;           // accelerating
                     vec3 out_ = vec3(aFrame.x, 0.0, aFrame.y);
                     vec3 side = vec3(-aFrame.y, 0.0, aFrame.x);
-                    float spread = 1.0 + fall * 0.02;
+                    // the same arc and spread as the water (Waterfalls._path)
+                    float arc = 5.0 * sqrt(2.0 * fall / 9.8), spread = 1.0 + 4.2 * pow(fall / aFrame.w, 0.6);
+                    float drift = puff * life * 60.0;
                     vec3 p = position + vec3(0.0, -fall, 0.0)
-                        + out_ * (8.0 + fall * (0.04 + 0.08 * aSeed.z))
-                        + side * (aSeed.w - 0.5) * aFrame.z * spread;
+                        + out_ * (arc + 6.0 * (1.0 - puff) + fall * 0.05 * (aSeed.z - 0.3) + drift * (aSeed.z - 0.5))
+                        + side * ((sw - 0.5) * aFrame.z * spread * mix(1.1, 1.5, puff) + drift * (aSeed.y - 0.5));
                     vec4 mv = modelViewMatrix * vec4(p, 1.0);
                     vDist = -mv.z;
                     gl_Position = projectionMatrix * mv;
-                    vA = smoothstep(0.0, 0.08, life) * (1.0 - smoothstep(0.55, 1.0, life)) * smoothstep(9000.0, 1500.0, vDist);
-                    gl_PointSize = clamp((6.0 + fall * 0.08) * 260.0 * uPx / max(vDist, 1.0), 1.0, 48.0);
+                    vA = smoothstep(0.0, 0.08 + 0.2 * puff, life) * (1.0 - smoothstep(0.55, 1.0, life)) * smoothstep(9000.0, 1500.0, vDist);
+                    // billows fade out right at the camera, where one would fill the screen
+                    vA *= mix(1.0, 0.75 * smoothstep(40.0, 260.0, vDist), puff);
+                    float size = mix((6.0 + fall * 0.08) * 260.0, (60.0 + 90.0 * life) * 900.0, puff);
+                    gl_PointSize = clamp(size * uPx / max(vDist, 1.0), 1.0, mix(48.0, 300.0, puff));
                 }`,
             fragmentShader: `
                 uniform vec3 uSunColor, uHaze; uniform float uGlow; varying float vA; varying float vDist;
@@ -911,46 +1236,60 @@ export class Waterfalls {
 
     setPixelScale(px) { if (this.sprayU) this.sprayU.uPx.value = px; }
 
-    _surfaceY(e, x, z) {
-        for (let y = e.h * 1.2; y > -e.h * 2; y -= 3) if (entitySDF(e, x, y, z) < 0) return y;
-        return null;
-    }
-
-    _radiusAt(e, ang, y) {
-        const dx = Math.cos(ang), dz = Math.sin(ang);
-        for (let r = e.r * 1.8; r > 0; r -= 6) if (entitySDF(e, dx * r, y, dz * r) < 0) return r;
-        return 0;
-    }
-
-    _place(e, ang0, rand) {
-        // look for a lip that is the outermost point on its side, so water falls clear
-        for (let tries = 0; tries < 12; tries++) {
-            const ang = ang0 + (tries ? (rand() - 0.5) * 1.4 : 0);
-            const lipR = this._radiusAt(e, ang, e.h * 0.05);
-            if (!lipR) continue;
-            let maxBelow = 0;
-            for (const y of [-e.h * 0.4, -e.h * 0.8, -e.h * 1.3, -e.h * 2, -e.d * 0.4]) maxBelow = Math.max(maxBelow, this._radiusAt(e, ang, y));
-            if (maxBelow > lipR + 4) continue;
-            const dx = Math.cos(ang), dz = Math.sin(ang);
-            const inR = lipR - 30;
-            const topY = this._surfaceY(e, dx * inR, dz * inR);
-            if (topY === null) continue;
-            const w = (e.small ? 14 : 26) + rand() * 20;
-            const len = (e.small ? 600 : 1000) + rand() * 700;
-            const P = (r, y) => new THREE.Vector3(e.pos[0] + dx * r, e.pos[1] + y, e.pos[2] + dz * r);
-            const pts = [P(inR, topY + 1.5), P(lipR - 2, topY - 1), P(lipR + 10, topY - 14), P(lipR + 18, topY - 50)];
-            for (let k = 1; k <= 16; k++) pts.push(P(lipR + 18 + k * 2.5, topY - 50 - (k / 16) * len));
-            const tangent = new THREE.Vector3(-dz, 0, dx);
-            const bottom = pts[pts.length - 1];
-            const mid = P(lipR + 18 + 20, 0);
-            return { pts, w, len: len + 80, tangent, dir: 1, normal: new THREE.Vector3(dx, 0, dz), x: mid.x, z: mid.z, top: e.pos[1] + topY - 50, bottomY: bottom.y + len * 0.4, mist: bottom.clone().setY(e.pos[1] + topY - 50 - len * 0.55) };
+    // The falls of one island, where its streams reach the rim (js/streams.js)
+    _place(e) {
+        for (const o of e.water?.falls || []) {
+            const f = this._path(e, o, e.water.streams[o.stream]);
+            if (!o.main) f.strand = true;
+            else {
+                const i = f.drops.findIndex((v) => v >= o.drop * 0.6);
+                f.mist = f.pts[i < 0 ? f.pts.length - 1 : i].clone();
+            }
+            this.list.push(f);
         }
-        return null;
     }
+
+    // The water's centre line: the last of the stream, then a falling arc from the lip.
+    _path(e, o, stream) {
+        const dx = Math.cos(o.ang), dz = Math.sin(o.ang), r0 = o.r, y0 = o.y, drop = o.drop;
+        const P = (r, y) => new THREE.Vector3(e.pos[0] + dx * r, e.pos[1] + y, e.pos[2] + dz * r);
+        const pts = [], drops = [];
+        let i = stream.length - 1;
+        while (i > 1 && Math.hypot(stream[i][0] - dx * r0, stream[i][1] - dz * r0) < (e.small ? 14 : 28)) i--;
+        for (; i < stream.length - 1; i++) {
+            const [x, z, y] = stream[i];
+            pts.push(new THREE.Vector3(e.pos[0] + x, e.pos[1] + y + 0.2, e.pos[2] + z)); drops.push(-Math.hypot(x - dx * r0, z - dz * r0));
+        }
+        pts.push(P(r0, y0 + 0.2)); drops.push(0);
+        const M = 34, arc = [[0, 0]];
+        for (let k = 1; k <= M; k++) {
+            const d = drop * Math.pow(k / M, 1.7);
+            // thrown clear at about 5 m/s, but never through the rock below the lip
+            let a = 5 * Math.sqrt((2 * d) / 9.8);
+            if (d < 220) for (let r = r0 + a + 40; r > r0 + a; r -= 3) if (entitySDF(e, dx * r, y0 - d, dz * r) < 3) { a = r - r0 + 2; break; }
+            // where rock pushes it out it leaves early and sails over, with no jog in the sheet
+            while (arc.length > 1) {
+                const [d1, a1] = arc[arc.length - 1], [d2, a2] = arc[arc.length - 2];
+                if ((a1 - a2) * (d - d2) > (a - a2) * (d1 - d2)) break;
+                arc.pop();
+            }
+            arc.push([d, a]);
+        }
+        for (let k = 1, j = 1; k <= M; k++) {
+            const d = drop * Math.pow(k / M, 1.7);
+            while (arc[j][0] < d - 1e-6) j++;
+            const [d1, a1] = arc[j - 1], [d2, a2] = arc[j];
+            pts.push(P(r0 + a1 + ((a2 - a1) * (d - d1)) / (d2 - d1), y0 + 0.2 - d)); drops.push(d);
+        }
+        return { pts, drops, w: o.w, drop, seed: o.seed, len: drop - drops[0], dir: 1, lip: P(r0, y0), tangent: new THREE.Vector3(-dz, 0, dx), normal: new THREE.Vector3(dx, 0, dz) };
+    }
+
+    // half its width d metres below the lip
+    _half(f, d) { return (f.w / 2) * (d < 0 ? Math.max(0.35, 0.8 + d * 0.008) : 0.8 + 4.2 * Math.pow(d / f.drop, 0.6) * Math.min(1, d / 60)); }
 
     _rising(e) {
-        // water that climbs from a pool on the summit into the sky
-        const topY = this._surfaceY(e, 0, 0) ?? e.h * 0.4;
+        // water that climbs from the pool on the summit into the sky
+        const topY = e.water.pools.find((p) => p.rising).y;
         for (let k = 0; k < 3; k++) {
             const a = (k / 3) * Math.PI * 2;
             const base = new THREE.Vector3(e.pos[0] + Math.cos(a) * 40, e.pos[1] + topY, e.pos[2] + Math.sin(a) * 40);
@@ -960,46 +1299,156 @@ export class Waterfalls {
                 const tw = a + t * 2.2;
                 pts.push(new THREE.Vector3(e.pos[0] + Math.cos(tw) * (40 + t * 120), base.y + t * 1500, e.pos[2] + Math.sin(tw) * (40 + t * 120)));
             }
-            this.list.push({ pts, w: 34, len: 1600, tangent: new THREE.Vector3(-Math.sin(a), 0, Math.cos(a)), dir: -1, rising: true, normal: new THREE.Vector3(Math.cos(a), 0, Math.sin(a)) });
+            this.list.push({ pts, w: 34, len: 1600, tangent: new THREE.Vector3(-Math.sin(a), 0, Math.cos(a)), dir: -1, rising: true, seed: k * 0.37, normal: new THREE.Vector3(Math.cos(a), 0, Math.sin(a)) });
         }
     }
 
     _build(scene) {
-        const pos = [], uv = [], lenA = [], dirA = [], idx = [];
+        const pos = [], uv = [], lenA = [], dirA = [], dropA = [], seedA = [], tanA = [], idx = [];
+        const COLS = 6;
+        const up = new THREE.Vector3(0, 1, 0), side = new THREE.Vector3(), front = new THREE.Vector3();
         for (const f of this.list) {
             const base = pos.length / 3;
             let acc = 0;
             for (let i = 0; i < f.pts.length; i++) {
                 if (i) acc += f.pts[i].distanceTo(f.pts[i - 1]);
-                const t = acc / f.len;
-                const half = (f.w / 2) * (1 + t * (f.rising ? 0.5 : 2.2));
-                let side = f.tangent;
+                const d = f.rising ? acc : f.drops[i];
+                const t = f.rising ? acc / f.len : (d - f.drops[0]) / f.len;
+                const half = f.rising ? (f.w / 2) * (1 + t * 0.5) : this._half(f, d);
+                side.copy(f.tangent);
                 if (f.rising) {
-                    const p = f.pts[i];
-                    side = new THREE.Vector3(p.x - f.pts[0].x, 0, p.z - f.pts[0].z).cross(new THREE.Vector3(0, 1, 0)).normalize();
-                    if (!isFinite(side.x) || side.lengthSq() < 0.5) side = f.tangent;
+                    side.set(f.pts[i].x - f.pts[0].x, 0, f.pts[i].z - f.pts[0].z).cross(up).normalize();
+                    if (!isFinite(side.x) || side.lengthSq() < 0.5) side.copy(f.tangent);
                 }
-                for (const sgn of [-1, 1]) {
-                    const p = f.pts[i].clone().addScaledVector(side, sgn * half);
+                front.copy(side).cross(up);
+                if (front.dot(f.normal) < 0) front.negate();
+                // the middle of the sheet stands out in front of its edges (flat on the brook)
+                const belly = f.rising ? half * 0.4 : half * 0.7 * Math.min(1, Math.max(0, d) / 60);
+                for (let c = 0; c <= COLS; c++) {
+                    const x = c / COLS, q = x * 2 - 1;
+                    const p = f.pts[i].clone().addScaledVector(side, q * half).addScaledVector(front, (1 - q * q) * belly);
                     pos.push(p.x, p.y, p.z);
-                    uv.push(sgn < 0 ? 0 : 1, Math.min(1, t));
-                    lenA.push(f.len); dirA.push(f.dir);
+                    uv.push(x, Math.min(1, t));
+                    lenA.push(f.len); dirA.push(f.dir); dropA.push(d); seedA.push(f.seed);
+                    tanA.push(side.x, side.y, side.z);
                 }
-                if (i) {
-                    const a = base + (i - 1) * 2;
-                    idx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2);
+                if (i) for (let c = 0; c < COLS; c++) {
+                    const a = base + (i - 1) * (COLS + 1) + c, b = a + COLS + 1;
+                    idx.push(a, a + 1, b, a + 1, b + 1, b);
                 }
             }
         }
         const geo = new THREE.BufferGeometry();
-        geo.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
-        geo.setAttribute("uv", new THREE.Float32BufferAttribute(uv, 2));
-        geo.setAttribute("aLen", new THREE.Float32BufferAttribute(lenA, 1));
-        geo.setAttribute("aDir", new THREE.Float32BufferAttribute(dirA, 1));
+        for (const [k, a, n] of [["position", pos, 3], ["uv", uv, 2], ["aLen", lenA, 1], ["aDir", dirA, 1], ["aDrop", dropA, 1], ["aSeed", seedA, 1], ["aTan", tanA, 3]]) geo.setAttribute(k, new THREE.Float32BufferAttribute(a, n));
         geo.setIndex(idx);
         geo.computeBoundingSphere();
         const m = new THREE.Mesh(geo, this.mat);
         m.renderOrder = 4;
+        m.frustumCulled = false;
+        scene.add(m);
+        return m;
+    }
+
+    // The springs and streams on the islands' tops: flat water lying in the beds that
+    // js/world.js shapes for it. One mesh for the whole sky.
+    _buildStreams(scene, entities) {
+        const pos = [], flow = [], edge = [], slope = [], idx = [];
+        // flow: metres along and across the stream; edge: metres in from the waterline,
+        // and how far the water is faded in where one piece takes over from another
+        const add = (e, x, y, z, u, v, ed, a, sl) => { pos.push(x + e.pos[0], y + e.pos[1], z + e.pos[2]); flow.push(u, v); edge.push(ed, a); slope.push(sl); };
+        const COLS = 8;
+        for (const e of entities) {
+            const W = e.water;
+            if (!W) continue;
+            for (const p of W.pools) {
+                const base = pos.length / 3, SEG = 48, rings = [0, 0.3, 0.6, 0.85, 1, 1.07];
+                for (const k of rings) for (let i = 0; i <= SEG; i++) {
+                    const a = (i / SEG) * Math.PI * 2, R = poolRadius(p, a), r = R * k;
+                    add(e, p.x + Math.cos(a) * r, p.y, p.z + Math.sin(a) * r, r, p.r, R - r, 1, -1);
+                }
+                for (let j = 0; j < rings.length - 1; j++) for (let i = 0; i < SEG; i++) {
+                    const a = base + j * (SEG + 1) + i, b = a + SEG + 1;
+                    idx.push(a, a + 1, b, a + 1, b + 1, b);
+                }
+            }
+            for (const pts of W.streams) {
+                // how far out of the pool each point is, so the stream takes over at its edge
+                const inPool = pts.map(([x, z]) => Math.min(...W.pools.map((p) => Math.hypot(x - p.x, z - p.z) - poolRadius(p, Math.atan2(z - p.z, x - p.x)))));
+                const first = Math.max(0, inPool.findIndex((d) => d > -8));
+                let along = 0, base = -1;
+                for (let i = first; i < pts.length; i++) {
+                    const [x, z, y, h] = pts[i], A = pts[Math.max(0, i - 1)], B = pts[Math.min(pts.length - 1, i + 1)];
+                    const L = Math.hypot(B[0] - A[0], B[1] - A[1]) || 1, nx = -(B[1] - A[1]) / L, nz = (B[0] - A[0]) / L;
+                    if (i > first) along += Math.hypot(x - A[0], z - A[1]);
+                    const fade = Math.min(1, (i - first) / 2), sl = Math.max(0, (A[2] - B[2]) / L), row = pos.length / 3;
+                    for (let c = 0; c <= COLS; c++) {
+                        const v = ((c / COLS) * 2 - 1) * (h + 2.5);
+                        add(e, x + nx * v, y + 0.06, z + nz * v, along, v, h - Math.abs(v), fade, sl);
+                    }
+                    if (base >= 0) for (let c = 0; c < COLS; c++) idx.push(base + c, row + c, base + c + 1, base + c + 1, row + c, row + c + 1);
+                    base = row;
+                }
+            }
+        }
+        const geo = new THREE.BufferGeometry();
+        for (const [k, a, n] of [["position", pos, 3], ["aFlow", flow, 2], ["aEdge", edge, 2], ["aSlope", slope, 1]]) geo.setAttribute(k, new THREE.Float32BufferAttribute(a, n));
+        geo.setIndex(idx);
+        const m = new THREE.Mesh(geo, new THREE.ShaderMaterial({
+            uniforms: this.u, transparent: true, depthWrite: false, side: THREE.DoubleSide, fog: false,
+            vertexShader: `
+                attribute vec2 aFlow, aEdge; attribute float aSlope;
+                varying vec2 vFlow, vEdge; varying float vSlope, vDist; varying vec3 vW;
+                void main(){
+                    vFlow = aFlow; vEdge = aEdge; vSlope = aSlope; vW = position;
+                    vec3 to = position - cameraPosition; vDist = length(to);
+                    // drawn a little nearer than it is, along the line of sight, so that the
+                    // coarser ground of a distant island doesn't cover it
+                    float near = 0.0012 + 0.011 * smoothstep(1500.0, 2300.0, vDist);
+                    gl_Position = projectionMatrix * viewMatrix * vec4(cameraPosition + to * (1.0 - near), 1.0);
+                }`,
+            fragmentShader: `
+                uniform float uTime, uGlow; uniform vec3 uSunColor, uHaze, uSunDir;
+                varying vec2 vFlow, vEdge; varying float vSlope, vDist; varying vec3 vW;
+                float h(vec2 p){ return fract(sin(dot(p, vec2(12.9898,78.233)))*43758.5453); }
+                float n(vec2 p){ vec2 i=floor(p), f=fract(p); f=f*f*(3.-2.*f); return mix(mix(h(i),h(i+vec2(1,0)),f.x), mix(h(i+vec2(0,1)),h(i+vec2(1,1)),f.x), f.y); }
+                void main(){
+                    float pool = step(vSlope, -0.5), s = max(vSlope, 0.0);
+                    float rapid = smoothstep(0.05, 0.3, s);
+                    // ripples: carried down the stream, or spreading from where the spring wells up
+                    float t = uTime * (3.5 + 6.0 * rapid);
+                    vec2 q = pool > 0.5 ? vW.xz : vec2(vFlow.x - t, vFlow.y * 1.7);
+                    vec2 drift = pool > 0.5 ? vec2(uTime * 0.7, -uTime * 0.5) : vec2(0.0);
+                    float far = smoothstep(900.0, 200.0, vDist);
+                    float a1 = n(q * 0.16 + drift * 0.2), a2 = n(q * 0.16 + vec2(0.6, 0.0) + drift * 0.2), a3 = n(q * 0.16 + vec2(0.0, 0.6) + drift * 0.2);
+                    float b1 = n(q * 0.55 - drift), b2 = n(q * 0.55 + vec2(0.5, 0.0) - drift), b3 = n(q * 0.55 + vec2(0.0, 0.5) - drift);
+                    vec2 slopeN = (vec2(a2 - a1, a3 - a1) * 0.35 + vec2(b2 - b1, b3 - b1) * 0.22 * far) * (0.35 + 0.65 * rapid + 0.25 * (1.0 - pool));
+                    float well = pool * exp(-pow(vFlow.x / (vFlow.y * 0.42), 2.0));       // the spring itself
+                    slopeN += well * vec2(cos(vFlow.x * 0.9 - uTime * 2.6)) * 0.07 * far;
+                    vec3 N = normalize(vec3(slopeN.x, 1.0, slopeN.y)), V = normalize(cameraPosition - vW);
+                    float light = clamp(dot(uHaze, vec3(0.33)) * 1.15, 0.06, 1.0);
+                    float deep = smoothstep(0.0, 11.0, vEdge.x);
+                    vec3 body = mix(vec3(0.13, 0.33, 0.29), vec3(0.02, 0.15, 0.17), deep) * light;
+                    body += vec3(0.05, 0.2, 0.2) * well * light;
+                    float fres = 0.03 + 0.97 * pow(1.0 - max(dot(N, V), 0.0), 5.0);
+                    vec3 R = reflect(-V, N);
+                    vec3 sky = mix(uHaze, uHaze * vec3(0.5, 0.68, 0.92), smoothstep(0.05, 0.7, R.y));
+                    vec3 col = mix(body, sky, clamp(fres + 0.06, 0.0, 1.0));
+                    col += uSunColor * pow(max(dot(R, uSunDir), 0.0), 320.0) * 2.2 * step(0.0, uSunDir.y);
+                    // broken water: white where it runs steep, in torn threads along the flow
+                    float th = n(vec2(q.x * 0.12, vFlow.y * 0.9)) * 0.55 + n(vec2(q.x * 0.3 + 9.0, vFlow.y * 2.1)) * 0.45;
+                    float foam = (1.0 - pool) * smoothstep(0.84 - 0.36 * rapid, 1.08 - 0.3 * rapid, th + 0.1 * rapid) * (0.6 + 0.3 * rapid);
+                    // a thin, broken line of froth where the water laps its bank
+                    foam = max(foam, smoothstep(1.9, 0.5, vEdge.x) * smoothstep(0.42, 0.72, n(q * 0.4 + 3.0)) * 0.55);
+                    col = mix(col, vec3(0.86, 0.93, 0.96) * (0.25 + 0.75 * light) * (0.5 + 0.5 * uSunColor), foam);
+                    col += vec3(0.1, 0.75, 0.9) * uGlow * (0.05 + 0.3 * well + 0.22 * foam);
+                    col = mix(col, uHaze, clamp(1.0 - exp(-vDist * 0.00008), 0., 1.));
+                    float a = mix(0.3, 0.88, deep);
+                    a = max(max(a, fres), foam) * smoothstep(-1.6, 0.7, vEdge.x) * vEdge.y;
+                    gl_FragColor = vec4(col, a);
+                    ${SHADER_END}
+                }`,
+        }));
+        m.renderOrder = 3;
         m.frustumCulled = false;
         scene.add(m);
         return m;
@@ -1016,11 +1465,14 @@ export class Waterfalls {
                 if (Math.hypot(p.x - f.pts[i].x, p.z - f.pts[i].z) < 22) return true;
                 continue;
             }
-            if (p.y > f.top || p.y < f.bottomY) continue;
-            const dx = p.x - f.x, dz = p.z - f.z;
+            const d = f.lip.y - p.y;
+            if (d < 5 || d > f.drop * 0.6) continue;
+            const c = f.pts[f.drops.findIndex((v) => v >= d)];
+            const dx = p.x - c.x, dz = p.z - c.z;
             const along = dx * f.tangent.x + dz * f.tangent.z;
             const across = dx * f.normal.x + dz * f.normal.z;
-            if (Math.abs(across) < 9 && Math.abs(along) < f.w * 0.8) return true;
+            const half = this._half(f, d);
+            if (across > -9 && across < 9 + half * 0.7 && Math.abs(along) < half) return true;
         }
         return false;
     }

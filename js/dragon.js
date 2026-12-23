@@ -159,7 +159,9 @@ export function skinMaterial(membrane) {
                 // the underside is paler and warmer
                 float under = step(vNy * (gl_FrontFacing ? 1.0 : -1.0), 0.0) * step(vSkin.x, 3.5);
                 diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * 1.7 + vec3(0.035, 0.022, 0.012), under);
-                diffuseColor.rgb *= 1.0 - vein * 0.3;` : `
+                // the thin skin between the bones is paler than the bones and veins
+                diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * 2.1 + vec3(0.03, 0.03, 0.045), clamp(thin, 0.0, 1.0) * 0.75);
+                diffuseColor.rgb *= 1.0 - vein * 0.42;` : `
                 if (vSkin.x > 1.5) {
                     // horn and claw: growth rings and lengthwise grain
                     float ring = sin(vM.y * 48.0 + sin(vM.x * 9.0) * 0.6) * 0.5 + 0.5;
@@ -198,6 +200,12 @@ export function skinMaterial(membrane) {
                     totalEmissiveRadiance += uSunColor * sss * (wrap * ${membrane ? "0.24" : "(0.12 + 0.3 * thin)"} + trans * thin * ${membrane ? "2.8" : "1.2"}) * day;
                     ${membrane ? `// sunlight on the far face glows through the membrane from any view angle
                     totalEmissiveRadiance += uSunColor * sss * max(0.0, -NdL) * thin * 0.35 * day;` : ""}
+                    // by night the moon (opposite the sun) shines softly through the wings, and a cool
+                    // edge of light picks the dragon out from the dark
+                    float dark = 1.0 - smoothstep(-0.16, 0.02, uSunDir.y);
+                    float edgeL = pow(1.0 - clamp(dot(normal, Vv), 0.0, 1.0), ${membrane ? "2.2" : "2.6"});
+                    totalEmissiveRadiance += dark * (vec3(0.30, 0.46, 0.85) * edgeL * ${membrane ? "0.10" : "0.20"}
+                        + diffuseColor.rgb * vec3(0.7, 0.85, 1.15) * ${membrane ? "(0.16 + 0.4 * thin * max(0.0, dot(normal, Lv)))" : "0.22"});
                     // the sky and the land below, reflected in the scales
                     vec3 Rw = (vec4(reflect(-Vv, normal), 0.0) * viewMatrix).xyz;
                     float fres = 0.04 + 0.96 * pow(1.0 - clamp(dot(normal, Vv), 0.0, 1.0), 5.0);

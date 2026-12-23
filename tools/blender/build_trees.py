@@ -2,7 +2,7 @@
 #   tex/leaves.png      a 2x2 atlas of leaf clusters rendered from modelled leaves
 #                       (0 broadleaf, 1 conifer spray, 2 weeping frond, 3 bark patch)
 #   tex/undergrowth.png a 2x2 atlas for ground cover (0 grass tuft, 1 fern, 2 flowers, 3 bush)
-#   tex/alien.png       the otherworldly atlas (twig of lance leaves, twig of leaflet fronds,
+#   tex/alien.png       the otherworldly atlas (rounded spray of small leaves, long airy spray,
 #                       filament curtain, bark patch)
 #   models/trees.glb    the otherworldly suite (see SPECIES below: Parasol, Veilwillow,
 #                       Cloudpad as canopy1-3; Corkscrew, Lantern fir, Bellcap as spire1-3), each as
@@ -15,11 +15,12 @@
 # leaf cards point away from the crown centre, so the crown shades as one soft mass).
 # Sizes match the old code-built trees: canopy ~48 m tall, ~34 m across; spire ~54 m.
 #
+# --atlas-only stops after the leaf pictures and leaves models/trees.glb alone.
 # Run: powershell -NoProfile -File tools/blender/run.ps1 tools/blender/build_trees.py [--render]
 # Game space is +y up; Blender gets (x, -z, y), which the glTF exporter turns back.
 
 import bpy, math, sys, os, random, traceback
-from mathutils import Vector, Matrix, Quaternion
+from mathutils import Vector, Matrix, Quaternion, noise
 
 argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
 ROOT = argv[0] if argv else os.getcwd()
@@ -470,7 +471,7 @@ def peel(p, T, d, rp, k=0.7):
     return p + e * rp * 1.25
 
 
-def tube(m, pts, radii, sides, col=(1, 1, 1), tile=3.2, cell=None, shade=None, glow=None,
+def tube(m, pts, radii, sides, col=(1, 1, 1), tile=7.0, cell=None, shade=None, glow=None,
          parent=None, flare=1.9, ridges=0, ridge_amp=0.0, cap=False, twist=0.0, ao=True, cap_start=False):
     """Bark tube. cell=None: tiling bark uv; cell=3: inside the atlas bark patch.
     glow: optional f(point, angle, distance along) -> night-glow mask for each vertex.
@@ -484,8 +485,12 @@ def tube(m, pts, radii, sides, col=(1, 1, 1), tile=3.2, cell=None, shade=None, g
     if cell is None:
         # near bark is drawn for hundreds of trees at once: keep it light (the bark normal
         # map carries the fine relief), and never more ridges than the sides can show
-        sides = max(3, round(sides * 0.72))
+        # except thick wood, whose outline is seen: enough sides and rings for lobes and burls
+        big = max(radii)
+        sides = 20 if big > 1.5 else 12 if big > 0.7 else max(3, round(sides * 0.72))
         ridges = min(ridges, max(0, sides // 2 - 1))
+        if big > 0.7 and parent is None:
+            pts, radii = resample(pts, radii, max(len(pts), 18 if big > 1.5 else 10))
     if parent is not None:
         # denser rings where the collar forms, so the swelling is a smooth curve
         thin = radii[0] < 0.5
@@ -524,7 +529,13 @@ def tube(m, pts, radii, sides, col=(1, 1, 1), tile=3.2, cell=None, shade=None, g
             if ridges and ra > 0:
                 ph = a * ridges + acc * twist
                 v = 0.62 * math.sin(ph) + 0.25 * math.sin(ph * 2.3 + acc * 0.9 + 1.7) + 0.13 * math.sin(a * 3 - acc * 0.37)
-            row.append(p + d * (r * (1 + ra * v)))
+            if cell is None and big > 0.3:
+                # real trunks are never round: slow swellings, and lobes that run up from the roots
+                q = p + d * r
+                w = 0.13 * noise.noise(Vector((q.x * 0.42, q.y * 0.2, q.z * 0.42))) + 0.06 * noise.noise(Vector((q.x * 1.1, q.y * 0.55, q.z * 1.1)) + Vector((7, 3, 1)))
+                row.append(p + d * (r * (1 + ra * v + w * 1.5 * (1 - 0.8 * wcol[i]) * clamp(radii[i] / 0.6))))
+            else:
+                row.append(p + d * (r * (1 + ra * v)))
             drow.append(d)
             rrow.append(v if ra > 0 else 0.0)
         grid.append(row); dirs.append(drow); ridge.append(rrow)
@@ -1067,6 +1078,98 @@ def cluster_twig_leaflet(m, rnd, c=1):
     frond(main[-1], Vector((0, 1, 0)), 0.1, 1.0)
 
 
+def soft_leaf(m, rnd, p, a, L, z, depth, tips):
+    """One small rounded leaf. depth 0 (back of the spray, shaded) .. 1 (front, lit)."""
+    col = jitter_col(rnd, rnd.choice(tips), 0.07)
+    col = tuple(x * (0.5 + 0.5 * depth) for x in col)
+    leafg(m, p + Vector((0, 0, z)), Vector((math.cos(a), math.sin(a), 0)), L, L * rnd.uniform(0.27, 0.34),
+          tuple(x * 0.62 for x in col), col, n=6, shape=rnd.uniform(0.72, 0.9), cup=0.004, curve=rnd.uniform(-0.35, 0.35))
+
+
+# Near-neutral on purpose: the game multiplies each island's own palette over them
+SOFT_TIPS = [(0.39, 0.44, 0.37), (0.44, 0.47, 0.40), (0.35, 0.42, 0.37), (0.42, 0.42, 0.40), (0.47, 0.48, 0.39)]
+
+
+def cluster_soft_clump(m, rnd, c=0):
+    """A loose, rounded spray: fine twigs fanning from the stem, forking once, with several
+    hundred small round leaves and sky showing between them. No hard outline, so a card
+    reads as a puff of leaves and not as one big feather."""
+    o = cell_origin(c)
+    stem = (0.1, 0.075, 0.065)
+    mains = 17
+    for layer in range(2):
+        for k in range(mains):
+            f = (k + rnd.uniform(0.2, 0.8)) / mains
+            a = math.radians(20 + 140 * f)
+            # reach of a round crown standing on the stem, in this direction
+            R = (0.06 + 0.8 * math.sin(a)) * rnd.uniform(0.8, 1.04) * (1 - 0.16 * layer)
+            d = Vector((math.cos(a), math.sin(a), 0))
+            pts, p, bend = [o.copy()], o.copy(), rnd.uniform(-0.5, 0.5)
+            for i in range(10):
+                d = (d + Vector((-d.y, d.x, 0)) * (bend / 10)).normalized()
+                p = p + d * (R / 10)
+                pts.append(p.copy())
+            if layer == 0:
+                twig(m, pts, 0.0042, stem)
+            for i in range(3, 11):
+                t = i / 10
+                dd = (pts[i] - pts[i - 1]).normalized()
+                a0 = math.atan2(dd.y, dd.x)
+                sgn = 1 if i % 2 else -1
+                ls = rnd.uniform(0.08, 0.14) * (1.1 - 0.35 * t)
+                b = a0 + sgn * rnd.uniform(0.5, 1.0)
+                q = pts[i] + Vector((math.cos(b), math.sin(b), 0)) * ls
+                if q.y < o.y + 0.04 or abs(q.x - o.x) > 0.45 or rnd.random() < 0.22:
+                    continue   # off the edge of the picture, or a gap for the sky
+                if layer == 0:
+                    twig(m, [pts[i], pts[i].lerp(q, 0.5), q], 0.0022, stem)
+                n = 5
+                for j in range(n):
+                    u = (j + 1) / n
+                    z = 0.012 * layer + rnd.uniform(0, 0.02)
+                    dep = clamp(0.25 + 0.4 * layer + rnd.uniform(0, 0.45))
+                    at = pts[i].lerp(q, u)
+                    b2 = b + (1 if j % 2 else -1) * rnd.uniform(0.35, 1.2) * (1 - 0.6 * (j == n - 1))
+                    L = rnd.uniform(0.036, 0.052)
+                    # leaves poking out of the cell would make fit_cell shrink the whole spray
+                    tip = at + Vector((math.cos(b2), math.sin(b2), 0)) * L
+                    if min(at.y, tip.y) < o.y + 0.01 or abs(tip.x - o.x) > 0.465 or tip.y > o.y + 0.92:
+                        continue
+                    soft_leaf(m, rnd, at, b2, L, z, dep, SOFT_TIPS)
+
+
+def cluster_soft_spray(m, rnd, c=1):
+    """A longer, airier spray for the willow, corkscrew and fir: a slender stem whose side
+    twigs sag to either side, hung with small leaves at loose, uneven angles."""
+    o = cell_origin(c)
+    stem = (0.1, 0.08, 0.085)
+    main = [o + Vector((math.sin(t * 2.6) * 0.06 * t, 0.9 * t, 0)) for t in [k / 20 for k in range(21)]]
+    twig(m, main, 0.005, stem)
+    n = 38
+    for k in range(n):
+        t = 0.08 + 0.9 * k / n
+        x = t * 20
+        p0 = main[int(x)].lerp(main[min(20, int(x) + 1)], x % 1)
+        sgn = 1 if k % 2 else -1
+        a = math.radians(90 - sgn * rnd.uniform(38, 72))
+        L = (0.40 * math.sin(math.pi * min(1.0, 0.18 + t * 0.8)) + 0.07) * rnd.uniform(0.75, 1.1)
+        d, p, pts = Vector((math.cos(a), math.sin(a), 0)), p0.copy(), [p0.copy()]
+        for i in range(9):
+            d = (d + Vector((0, -0.07, 0))).normalized()
+            p = p + d * (L / 9)
+            pts.append(p.copy())
+        twig(m, pts, 0.0026, stem)
+        for i in range(1, 10):
+            dd = (pts[i] - pts[i - 1]).normalized()
+            a0 = math.atan2(dd.y, dd.x)
+            for sg in (-1, 1):
+                if rnd.random() < 0.12:
+                    continue
+                soft_leaf(m, rnd, pts[i - 1].lerp(pts[i], rnd.random()), a0 + sg * rnd.uniform(0.35, 1.1),
+                          rnd.uniform(0.036, 0.054), rnd.uniform(0, 0.02), clamp(0.3 + rnd.uniform(0, 0.7)), SOFT_TIPS)
+        soft_leaf(m, rnd, pts[-1], math.atan2(d.y, d.x), 0.05, 0.02, 0.9, SOFT_TIPS)
+
+
 def cluster_filaments(m, rnd, c=2):
     """Strands falling from the top centre of the cell, beaded, brightening toward the tips."""
     cx, cy = c % 2, c // 2
@@ -1159,7 +1262,8 @@ def spiral_glow(freq, turns, width=0.92, amp=0.7, fade=None):
     """Glowing veins winding up a trunk: a mask from the vertex's angle and height."""
     def f(q, a, s):
         v = math.sin(a * turns + q.y * freq)
-        g = amp * clamp((v - width) / (1 - width))
+        # fades out above the roots, whose own surface would cut it off in a jagged line
+        g = amp * clamp((v - width) / (1 - width)) * clamp((q.y - 4.5) / 5.0)
         return g * (fade(q) if fade else 1.0)
     return f
 
@@ -1633,7 +1737,9 @@ def main():
         build_atlas((cluster_broadleaf, cluster_conifer, cluster_weeper), "leaves", bark=True)
         build_atlas((cluster_grass, cluster_fern, cluster_flowers, cluster_bush), "undergrowth", seed=11)
     if "--no-atlas" not in argv:
-        build_atlas((cluster_twig_lance, cluster_twig_leaflet, cluster_filaments), "alien", bark=True, seed=5)
+        build_atlas((cluster_soft_clump, cluster_soft_spray, cluster_filaments), "alien", bark=True, seed=5)
+    if "--atlas-only" in argv:
+        return
     objs = []
     for build, idx, seed in SPECIES:
         for m in build(idx, seed):

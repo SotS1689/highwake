@@ -1,7 +1,7 @@
 // Surface-nets mesher for one island's signed-distance field, with vertex colours,
 // glow, ambient occlusion and spots for trees and hanging vines.
 
-import { entitySDF } from "./world.js";
+import { entitySDF, bedAt } from "./world.js";
 import { mulberry32 } from "./noise.js";
 
 const lin = (c) => Math.pow(c, 2.2);
@@ -106,9 +106,15 @@ export function meshEntity(e) {
     const eps = c * 0.6;
     const nz2 = e.noise;
     const H = e.h || 100;
-    const treeChance = (e.trees || 0) * (c * c) / (30 * 30);
+    // a quarter as many trees as there used to be, each about a third larger, and thinTrees
+    // then keeps half of those: open woodland of big trees, and the drawing time saved goes
+    // into each tree and into a sharper picture
+    const treeChance = 0.25 * (e.trees || 0) * (c * c) / (30 * 30);
     const vineChance = (c * c) / (32 * 32);
     const isBridge = e.kind === "bridge";
+
+    const near = { edge: Infinity, pool: Infinity, level: 0 };
+    const glade = e.small ? 0.6 : 1;      // trees stand back from the springs, so the water shows from the air
 
     for (let v = 0; v < nv; v++) {
         const x = pos[v * 3], y = pos[v * 3 + 1], z = pos[v * 3 + 2];
@@ -131,7 +137,16 @@ export function meshEntity(e) {
         const under = isBridge ? smooth(0.2, -0.6, gy) * 0.6 : smooth(-H * 0.2, -H * 1.6, y) * smooth(0.3, -0.3, gy);
         r += (0.34 - r) * under; g += (0.34 - g) * under; bl += (0.40 - bl) * under;
         // grass and moss on the tops
-        const grass = smooth(0.5, 0.78, gy) * (isBridge ? 1 : smooth(-H * 0.6, -H * 0.2, y));
+        let grass = smooth(0.5, 0.78, gy) * (isBridge ? 1 : smooth(-H * 0.6, -H * 0.2, y));
+        // beside water: a stony bed, wet and dark below the waterline, then lush banks
+        near.edge = near.pool = Infinity;
+        if (e.water && y > -H * 0.5) bedAt(e, x, z, near);
+        const wet = near.edge < 30 && y < near.level + 25 ? smooth(4, -1.5, near.edge) : 0;
+        if (wet > 0) {
+            grass *= 1 - wet;
+            const k = wet * smooth(6, -1, near.edge);
+            r += (0.34 - r) * k; g += (0.33 - g) * k; bl += (0.29 - bl) * k;
+        }
         if (grass > 0) {
             const t = nA * 0.5 + 0.5;
             let gr = 0.13 + (0.06 - 0.13) * t, gg = 0.38 + (0.36 - 0.38) * t, gb = 0.15 + (0.30 - 0.15) * t;
@@ -152,9 +167,9 @@ export function meshEntity(e) {
         if (e.glowy) gw = Math.max(gw, grass * 0.8);
         glow[v] = gw;
 
-        if (!isBridge && gy > 0.84 && rand() < treeChance) {
+        if (!isBridge && gy > 0.84 && rand() < treeChance && near.edge > 16 * glade && near.pool > 42 * glade) {
             const forest = nz2.noise3(x * 0.0022 + 9, z * 0.0022, 3);
-            if (forest > -0.25) trees.push(x, y, z, 0.7 + rand() * 0.7, rand());
+            if (forest > -0.25) trees.push(x, y, z, 1.0 + rand() * 0.8, rand());
         }
         if (gy < -0.55 && rand() < vineChance && vines.length < 1800 * 4) vines.push(x, y, z, 0.4 + rand() * rand() * 1.8);
     }
@@ -163,7 +178,33 @@ export function meshEntity(e) {
         position: new Float32Array(pos),
         normal, color, glow,
         index: new Uint32Array(idx),
-        trees: new Float32Array(trees),
+        trees: new Float32Array(thinTrees(trees, 0.5, (e.seed || 1) * 53 + 11)),
         vines: new Float32Array(vines),
     };
+}
+
+// Keep only a share of the trees (x, y, z, size, kind for each), taking them from where they
+// stand closest together, so thinning leaves no bald patches. The smaller of the two closest
+// goes. Every tree has its own liking for company, so groves and gaps stay uneven.
+function thinTrees(trees, keep, seed) {
+    const n = trees.length / 5, rand = mulberry32(seed);
+    const alive = new Array(n).fill(true), near = new Int32Array(n), gap = new Float64Array(n);
+    const room = Array.from({ length: n }, () => 0.6 + rand() * 0.8);
+    const find = (i) => {
+        near[i] = -1; gap[i] = Infinity;
+        for (let j = 0; j < n; j++) {
+            if (j === i || !alive[j]) continue;
+            const d = Math.hypot(trees[i * 5] - trees[j * 5], trees[i * 5 + 1] - trees[j * 5 + 1], trees[i * 5 + 2] - trees[j * 5 + 2]) * room[i] * room[j];
+            if (d < gap[i]) { gap[i] = d; near[i] = j; }
+        }
+    };
+    for (let i = 0; i < n; i++) find(i);
+    for (let left = n, want = Math.ceil(n * keep); left > want; left--) {
+        let a = -1;
+        for (let i = 0; i < n; i++) if (alive[i] && (a < 0 || gap[i] < gap[a])) a = i;
+        const b = near[a], out = b >= 0 && trees[b * 5 + 3] < trees[a * 5 + 3] ? b : a;
+        alive[out] = false;
+        for (let i = 0; i < n; i++) if (alive[i] && near[i] === out) find(i);
+    }
+    return trees.filter((_, i) => alive[Math.floor(i / 5)]);
 }

@@ -5,8 +5,8 @@
 // It reads the scene's depth so islands, whales and the dragon sit inside the clouds
 // correctly, then adds low-lying haze in the same march: aerial perspective that
 // thickens toward the deck and warms toward the sun.
-// Performance: the march runs at reduced resolution into its own target; the single
-// final pass (post.js) lays it over the scene and adds the haze, which is analytic.
+// Performance: the march runs at reduced resolution into its own target; CloudBlendPass
+// (post.js) lays it over the scene and adds the haze, which is analytic.
 
 import * as THREE from "three";
 import { Pass, FullScreenQuad } from "three/addons/postprocessing/Pass.js";
@@ -82,10 +82,19 @@ const shader = {
                 // interleaved gradient noise: a much finer, more even dither than white noise
                 float jit = fract(52.9829189 * fract(dot(gl_FragCoord.xy + uFrame * 5.588238, vec2(0.06711056, 0.00583715))));
                 float sunUp = clamp(uSunDir.y * 3.0 + 0.2, 0.0, 1.0);
+                vec2 sunStep = uSunDir.xz * (uSunDir.y < -0.07 ? -1.0 : 1.0);
+                sunStep *= 1.0 / max(length(sunStep), 0.2);
                 float phase = pow(max(dot(D, uSunDir), 0.0), 8.0) * 0.8 + pow(max(dot(D, uSunDir), 0.0), 2.0) * 0.25;
                 // island shadow on this ray's stretch of cloud, taken where it enters the tops
                 vec3 pe = uCam + D * max(t0, 0.0);
                 float isl = 1.0 - (1.0 - islandShadow(vec3(pe.x, 260.0, pe.z), uSunDir)) * 0.55;
+                // folds shaded where the cloud toward the sun stands higher, judged once per ray
+                float tm = t0 + min(len, 220.0 / max(abs(D.y), 0.05));
+                vec2 fp = (uCam + D * tm).xz, sq = fp + sunStep * (170.0 + tm * 0.012);
+                vec2 d1 = vec2(uTime * 0.0002, uTime * 0.000085), d2 = -vec2(uTime * 0.00032, uTime * 0.000136);
+                float rise = (texture2D(uNoise, sq * 0.00027 + d1).r - texture2D(uNoise, fp * 0.00027 + d1).r) * 0.32
+                           + (texture2D(uNoise, sq * 0.0009 + d2).g - texture2D(uNoise, fp * 0.0009 + d2).g) * 0.14;
+                float fold = 1.0 - 0.7 * smoothstep(-0.008, 0.028, rise);
                 for (int i = 0; i < 96; i++) {
                     if (i >= N || T < 0.02) break;
                     float s0 = (float(i) + jit) / float(N);
@@ -100,6 +109,7 @@ const shader = {
                         // lit from above: bright tops, blue-grey depths, a silver rim toward the sun
                         float hgt = clamp((p.y - YB) / max(top - YB, 1.0), 0.0, 1.0);
                         float lit = pow(hgt, 0.8) * (0.75 + 0.25 * sunUp);
+                        lit *= fold;
                         vec3 c = mix(uShade, uLit, clamp(lit * 0.9 + 0.1, 0.0, 1.0));
                         c += uSunColor * phase * (0.35 + 0.65 * (1.0 - d)) * sunUp * 0.6;
                         c *= isl;
@@ -222,9 +232,9 @@ export class VolumetricClouds extends Pass {
     setSize(w, h) {
         const cw = Math.max(1, Math.round(w * this.scale)), ch = Math.max(1, Math.round(h * this.scale));
         this.target.setSize(cw, ch);
-        for (const t of this.hist) t.setSize(cw, ch);
         this.ru.uTexel.value.set(1 / cw, 1 / ch);
-        this.reset = true;
+        // (the history keeps its old size until the next frame has read it: starting afresh
+        // showed one raw, speckled frame at every change of drawing size)
         this.u.uTexel.value.set(1 / w, 1 / h);
     }
 
@@ -249,6 +259,7 @@ export class VolumetricClouds extends Pass {
         r.uCam.value.copy(cam.position); r.uNear.value = cam.near; r.uFar.value = cam.far;
         r.uPrevVP.value.copy(this.prevVP);
         r.uReset.value = this.reset ? 1 : 0;
+        if (write.width !== this.target.width || write.height !== this.target.height) write.setSize(this.target.width, this.target.height);
         renderer.setRenderTarget(write);
         this.resolveQuad.render(renderer);
         this.hist.reverse();
