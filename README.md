@@ -50,6 +50,7 @@ Push the folder to a GitHub repo under SotS1689 and turn on GitHub Pages. The li
 - `js/mesher.js` + `js/mesher.worker.js`: turns each island's distance field into a mesh (surface nets) in web workers, with colours, ambient occlusion and spots for trees and vines.
 - `js/islands.js`: island meshes, forests, hanging vines, streams and waterfalls.
 - `js/streams.js`: where each waterfall's spring and stream run (made by `tools/make_streams.mjs`, not edited by hand).
+- `js/worldtree.js`: how the Worldtree is grown, and how much of it to draw.
 - `js/landmarks.js`: the Crown, Worldtree, Titan's Rest, Listening Stone, Stormeye, Bellstone, rings, arch markers, thermals, and their colliders.
 - `js/creatures.js`: sky whales, skylings, lantern-jellies, sky rays and the Worldtree's seed wisps.
 - `js/vessel.js`: input (mouse, keys, gamepad), flight model, trails and chase camera.

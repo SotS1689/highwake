@@ -463,6 +463,60 @@ export function barkMaterial() {
     return m;
 }
 
+// Bark of the Worldtree: the same picture as barkMaterial, at two sizes (furrows a man could walk
+// in, and the torn plates on them). The wood runs from 600 m round to a hand's width, so the
+// number of times the picture goes round doubles step by step with the girth (barkAt), and the
+// grain always runs along the wood. Ash-silver plates, warm dark furrows, lichen, moss at the foot.
+export function giantBarkMaterial() {
+    const m = glowMaterial({ roughness: 0.92 }, "#7fe8ff");
+    m.userData.flex = "aBark.w";
+    const base = m.onBeforeCompile;
+    m.onBeforeCompile = (sh, r) => {
+        base(sh, r);
+        sh.uniforms.tBark2 = { value: textures().bark2 };
+        sh.vertexShader = sh.vertexShader
+            .replace("#include <common>", "#include <common>\nattribute vec4 aBark; varying vec3 vGrain; varying vec4 vSpot; varying vec3 vSlow;")
+            .replace("#include <begin_vertex>", `#include <begin_vertex>
+                vGrain = vec3(uv, aBark.x); vSpot = vec4(position, 0.0); vSlow = vec3(aBark.yz, objectNormal.y);`);
+        sh.fragmentShader = sh.fragmentShader
+            .replace("#include <common>", `#include <common>
+                varying vec3 vGrain; varying vec4 vSpot; varying vec3 vSlow; uniform sampler2D tBark2;${VEIN_GLSL}
+                // tile: how wide one picture is, in metres; slip: nudges where the doubling happens
+                vec3 barkAt(float tile, float slip, vec2 dx, vec2 dy){
+                    float q = log2(max(vGrain.z / tile, 1.0)) + slip, n = max(floor(q), 0.0);
+                    vec2 a = vec2(exp2(n), 0.6 / tile), b = vec2(a.x * 2.0, a.y * 1.3);
+                    vec3 A = textureGrad(tBark2, vGrain.xy * a + n * 0.37, dx * a, dy * a).xyz, B = textureGrad(tBark2, vGrain.xy * b + n * 0.37 + 0.37, dx * b, dy * b).xyz;
+                    return mix(A, B, smoothstep(0.3, 0.7, q - n));
+                }`)
+            .replace("#include <color_fragment>", `#include <color_fragment>
+                vec2 gdx = dFdx(vGrain.xy), gdy = dFdy(vGrain.xy);
+                float bn = vn3(vSpot.xyz * 0.045), dist = length(vViewPosition), big = vSlow.y;
+                float wB = smoothstep(25.0, 120.0, vGrain.z), wF = 1.0 - smoothstep(500.0, 1500.0, dist);
+                vec3 kB = mix(vec3(0.5, 0.5, 0.75), barkAt(95.0, (bn - 0.5) * 0.5, gdx, gdy), wB);
+                vec3 kF = wF > 0.01 ? mix(vec3(0.5, 0.5, 0.7), barkAt(19.0, (bn - 0.5) * 0.5, gdx, gdy), wF) : vec3(0.5, 0.5, 0.7);
+                float bh = clamp(kB.z * 0.62 + kF.z * 0.42, 0.0, 1.0);
+                vec3 plate = mix(vec3(0.33, 0.30, 0.26), vec3(0.47, 0.45, 0.42), smoothstep(0.3, 0.7, vSlow.x));
+                plate = mix(plate, vec3(0.38, 0.26, 0.17), smoothstep(0.5, 0.8, bn) * 0.4);
+                vec3 bc = mix(vec3(0.115, 0.086, 0.068), plate, smoothstep(0.2, 0.85, bh)) * (0.8 + 0.35 * bh);
+                bc = mix(bc, vec3(0.46, 0.52, 0.42), smoothstep(0.56, 0.72, big * 0.6 + (1.0 - bn) * 0.45) * smoothstep(0.5, 0.75, bh) * 0.45);
+                float moss = smoothstep(0.62, 0.95, (1.0 - bn) * 0.34 + max(vSlow.z, 0.0) * 0.45 * smoothstep(-420.0, -120.0, vSpot.y) * (1.0 - smoothstep(150.0, 500.0, vSpot.y)) + 0.6 * exp(-max(vSpot.y, 0.0) / 130.0) * smoothstep(-260.0, -20.0, vSpot.y) + (vSlow.x - 0.5) * 0.35);
+                bc = mix(bc, mix(vec3(0.04, 0.07, 0.02), vec3(0.14, 0.2, 0.06), bh), moss * 0.7);
+                diffuseColor.rgb *= bc * 1.2;`)
+            .replace("uGlowColor * vGlow *", "uGlowColor * vGlow * (0.05 + 1.7 * (1.0 - smoothstep(0.2, 0.62, bh))) *")
+            .replace("#include <normal_fragment_maps>", `{
+                // which way the grain and the girth run here, from how they change across the screen
+                vec3 px = dFdx(-vViewPosition), py = dFdy(-vViewPosition), qx = cross(py, normal), qy = cross(normal, px);
+                vec2 mx = gdx * vec2(vGrain.z, 1.0), my = gdy * vec2(vGrain.z, 1.0);
+                vec3 T = qx * mx.x + qy * my.x, B = qx * mx.y + qy * my.y;
+                float k = inversesqrt(max(max(dot(T, T), dot(B, B)), 1e-12)) * (gl_FrontFacing ? 1.0 : -1.0);
+                vec2 bs = ((kB.xy * 2.0 - 1.0) * 0.95 + (kF.xy * 2.0 - 1.0) * 0.45) * (1.0 - moss * 0.45);
+                normal = normalize(normal + (T * bs.x + B * bs.y) * k);
+            }`);
+    };
+    m.customProgramCacheKey = () => "giantbark3";
+    return addWind(m, 0, false);
+}
+
 // Leaf-clump cards from the tree atlas; normals keep pointing outward on both faces
 // Wind for instanced plants: the further a vertex is from the base (up a trunk, or down
 // a hanging vine), the more it sways; leaf cards also flutter. Gusts roll across the
@@ -474,7 +528,8 @@ export function addWind(m, strength = 1, flutter = true) {
         for (const u of ["uTime", "uDragonPos", "uTrail", "uBeatPos", "uBeatAge", "uBeatAmp"]) sh.uniforms[u] = shared[u];
         sh.vertexShader = sh.vertexShader
             .replace("#include <common>", "#include <common>\nuniform float uTime;" + DRAGON_WAKE_GLSL
-                + (m.userData.cards ? "\nattribute vec3 aStem; attribute float aPhase;" : ""))
+                + (m.userData.cards ? "\nattribute vec3 aStem; attribute float aPhase;" : "")
+                + (m.userData.flex === "aFlex" ? "\nattribute float aFlex;" : ""))
             .replace("#include <project_vertex>", `{
                 vec3 ip = modelMatrix[3].xyz;
                 mat3 om = mat3(modelMatrix);
@@ -492,8 +547,8 @@ export function addWind(m, strength = 1, flutter = true) {
                 // the dragon's air on the trunk, read once at the plant's own axis: wood is stiff,
                 // so even a tall tree only leans a little, springs back past upright and settles
                 float since, agit;
-                vec3 shove = transpose(om) * dragonAir(vec3(ip.x, wpv.y, ip.z), since, agit) / s2;
-                vec3 lean = shove * springy(since, ${m.userData.limbs ? "2.3, 0.8) * 1.5" : "3.0, 0.9) * 5.0"} * k;
+                ${m.userData.flex ? "vec3 lean = vec3(0.0);" : `vec3 shove = transpose(om) * dragonAir(vec3(ip.x, wpv.y, ip.z), since, agit) / s2;
+                vec3 lean = shove * springy(since, ${m.userData.limbs ? "2.3, 0.8) * 1.5" : "3.0, 0.9) * 5.0"} * k;`}
                 vec3 grip = ${m.userData.cards ? "aStem" : "transformed"};   // where this bit holds on to the wood
                 ${m.userData.cards ? `
                 #ifdef USE_INSTANCING
@@ -515,8 +570,8 @@ export function addWind(m, strength = 1, flutter = true) {
                     float L = length(off), bl = length(blow);
                     if (L > 1e-3 && bl > 1e-3) off = normalize(off + blow / bl * L * min(ag, 1.2) * 0.7) * L;
                     // sprigs right in front of the camera draw in, so a crown never blocks the view
-                    transformed = aStem + off * smoothstep(5.0, 26.0, distance(sw, cameraPosition));
-                }` : m.userData.limbs ? `
+                    transformed = aStem + off * smoothstep(5.0, 26.0, distance(sw, cameraPosition)${m.userData.flex ? " * 0.6" : ""});
+                }` : m.userData.limbs || m.userData.flex ? `
                 vec3 blow = transpose(om) * dragonAir(wpv, since, agit) / s2;` : ""}
                 ${m.userData.limbs ? `{
                     // limbs: the further out from the trunk, the thinner and springier the wood.
@@ -527,6 +582,18 @@ export function addWind(m, strength = 1, flutter = true) {
                     transformed.x += cos(uTime * 1.1 + dot(grip, vec3(0.07, 0.04, 0.09))) * gust * limb * 0.3;
                     transformed += blow * springy(since, 4.4, 1.3) * limb * 3.2;
                 }` : ""}
+                ${m.userData.flex ? `{
+                    // the Worldtree: every spot on it knows how freely it swings (flex: 0 on the great
+                    // limbs, 1 at a twig's end, more down a hanging frond). Bark, leaves and what
+                    // hangs from them follow this one rule. It is huge, so it moves slowly.
+                    float fx = ${m.userData.flex};
+                    transformed.y += sin(uTime * 0.7 + dot(grip, vec3(0.011, 0.005, 0.013))) * gust * min(fx, 1.5) * 0.9;
+                    transformed.x += sin(uTime * 0.53 + dot(grip, vec3(0.008, 0.006, 0.011))) * gust * fx * 1.3;
+                    transformed.z += cos(uTime * 0.47 + dot(grip, vec3(0.010, 0.007, 0.007))) * gust * fx * 1.0;
+                    transformed += blow * springy(since, 2.4, 0.8) * min(fx, 3.0) * 7.0;
+                }` : ""}
+                ${m.userData.hair ? `// never thinner than about half a pixel, so threads don't break up into dots
+                transformed += objectNormal * max(0.0, distance(wpv, cameraPosition) * 0.0007 - 0.2);` : ""}
                 transformed.x += sway * k * 0.8 + sin(uTime * 2.9 + ip.z * 0.03) * k * 0.12;
                 transformed.z += cos(uTime * 1.05 + ip.z * 0.012) * gust * k * 0.45;
                 transformed += lean;
@@ -546,7 +613,7 @@ export function addWind(m, strength = 1, flutter = true) {
             #include <project_vertex>`);
     };
     const key = m.customProgramCacheKey?.bind(m);
-    m.customProgramCacheKey = () => (key ? key() : "") + "wind5" + strength + flutter + (m.userData.windHeight || 50) + (m.userData.cards ? "cards" : "") + (m.userData.limbs ? "limbs" : "");
+    m.customProgramCacheKey = () => (key ? key() : "") + "wind5" + strength + flutter + (m.userData.windHeight || 50) + (m.userData.cards ? "cards" : "") + (m.userData.limbs ? "limbs" : "") + (m.userData.flex || "") + (m.userData.hair ? "hair" : "");
     return m;
 }
 
@@ -559,8 +626,10 @@ export function addWind(m, strength = 1, flutter = true) {
 // and beads), with only a touch of the world's glow colour
 // packed: the sprig sheet (tools/blender/build_sprigs.py), which holds light and shade and the
 // way each leaf faces instead of colours, so every leaf catches the light in its own way
-export function foliageMaterial(glowColor = null, map = null, recolor = false, wind = 1, selfGlow = false, packed = false) {
+// data: userData for the wind shader (cards, limbs, flex: see addWind)
+export function foliageMaterial(glowColor = null, map = null, recolor = false, wind = 1, selfGlow = false, packed = false, data = null) {
     const m = glowMaterial({ roughness: packed ? 0.62 : 0.85, map: map || textures().tree, alphaTest: 0.5, side: THREE.DoubleSide, alphaToCoverage: !!map }, glowColor);
+    Object.assign(m.userData, data);
     const base = m.onBeforeCompile;
     m.onBeforeCompile = (sh, r) => {
         base(sh, r);

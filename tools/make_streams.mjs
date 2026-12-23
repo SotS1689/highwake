@@ -7,7 +7,7 @@ import { writeFileSync } from "node:fs";
 import { buildWorld, entitySDF } from "../js/world.js";
 import { makeNoise, mulberry32 } from "../js/noise.js";
 
-// the Worldtree's roots run straight out from it (landmarks.js _worldtree): how far (x, z) is from one
+// the Worldtree's roots run straight out from it (worldtree.js): how far (x, z) is from one
 const ROOTS = Array.from({ length: 18 }, (_, s) => (Math.floor(s / 3) / 6) * Math.PI * 2 + [0, -0.38, 0.38][s % 3]);
 const fromRoot = (e, x, z) => (e.id !== "verdance" ? Infinity : Math.min(...ROOTS.map((a) => (x * Math.cos(a) + z * Math.sin(a) < 0 ? Infinity : Math.abs(z * Math.cos(a) - x * Math.sin(a))))));
 
