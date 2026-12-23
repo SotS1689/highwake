@@ -61,7 +61,8 @@ class RaysPass extends Pass {
     }
     setSize(w, h) { this.target.setSize(Math.max(1, Math.round(w / 2)), Math.max(1, Math.round(h / 2))); }
     render(renderer, writeBuffer, readBuffer) {
-        this.uniforms.tDiffuse.value = readBuffer.texture;
+        // (the averaged picture: the raw one's edges shift every frame, and so did the shafts)
+        this.uniforms.tDiffuse.value = this.taa?.enabled ? this.taa.texture : readBuffer.texture;
         renderer.setRenderTarget(this.target);
         this.trace.render(renderer);
     }
@@ -89,7 +90,7 @@ export class Cinematic {
         this.rays.on = q.rays > 0;
         this.rays.enabled = this.rays.on;
         this.rays.uniforms.uSamples.value = q.rays || 32;
-        this.gradeU.uGrain.value = q.grain ?? 0.025;
+        this.gradeU.uGrain.value = q.grain ?? 0.004;
     }
 
     update(camera, dt, time, speed = 0) {

@@ -2,8 +2,9 @@
 // possible (each full-screen pass costs about 10 ms at 1080p on integrated graphics):
 //
 //   scene (HDR, with depth), drawn smaller than the screen on slower computers
-//   -> temporal anti-aliasing: each frame blended with the ones before it
 //   -> clouds (raymarched at reduced size)        volclouds.js
+//      and, with them, one pass laying clouds and haze over the scene (CloudBlendPass)
+//   -> temporal anti-aliasing: each frame blended with the ones before it
 //   -> sun shafts (half size)                      cinematic.js
 //   -> bloom (a small mip chain, half size and below)
 //   -> ONE final pass at the screen's own size: sharpened upscale of the scene, clouds +
@@ -12,12 +13,100 @@
 
 import * as THREE from "three";
 import { Pass, FullScreenQuad } from "three/addons/postprocessing/Pass.js";
-import { DECK_TOP } from "./volclouds.js";
+import { DECK_BASE, DECK_TOP } from "./volclouds.js";
 import { shared } from "./gfx.js";
 
 const VS = /* glsl */ `varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`;
 
 const quad = (frag, uniforms) => new FullScreenQuad(new THREE.ShaderMaterial({ vertexShader: VS, fragmentShader: frag, uniforms, depthTest: false, depthWrite: false }));
+
+// ---- clouds and haze over the scene -------------------------------------------------------
+// needs tDepth, uNear, uFar, uInvProj, uCamWorld, uCam, uHaze, uSunColor, uSunDir
+const HAZE_GLSL = /* glsl */ `
+    vec3 hazeOver(vec3 col, vec2 uv){
+        // low-lying haze: thickest at the deck, thinning with height, warm toward the sun
+        vec4 vp = uInvProj * vec4(uv * 2.0 - 1.0, 1.0, 1.0);
+        vec3 vdir = normalize(vp.xyz / vp.w);
+        vec3 D = normalize(mat3(uCamWorld) * vdir);
+        float depth = texture2D(tDepth, uv).x;
+        if (depth < 0.99999) {
+            float tHit = perspectiveDepthToViewZ(depth, uNear, uFar) / vdir.z;
+            float tEnd = min(tHit, 60000.0);
+            float k = 0.00045;
+            float y0 = uCam.y - ${DECK_TOP.toFixed(1)};
+            float hd = abs(D.y) > 1e-3 ? (exp(-k * max(y0, 0.0)) - exp(-k * max(y0 + D.y * tEnd, 0.0))) / (k * D.y) : exp(-k * max(y0, 0.0)) * tEnd;
+            float haze = 1.0 - exp(-max(hd, 0.0) * 0.000016);
+            vec3 hz = mix(uHaze, uSunColor * 0.9, pow(max(dot(D, uSunDir), 0.0), 6.0) * 0.4);
+            col = mix(col, hz, haze);
+        }
+        return col;
+    }`;
+
+// Lays the clouds and the haze over the scene before the frames are averaged. Both follow the
+// scene's depth, whose outlines step about with each frame's sub-pixel nudge. Laid over the
+// finished average (as they once were) those outlines stayed blocky and flickered; laid under
+// it, they are smoothed with everything else.
+export class CloudBlendPass extends Pass {
+    constructor(camera, clouds) {
+        super();
+        this.camera = camera; this.clouds = clouds;
+        this.needsSwap = false;
+        // (its own target: the composer's two share one depth image, which this pass reads)
+        this.target = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, depthBuffer: false });
+        this.u = {
+            tScene: { value: null }, tDepth: { value: null }, tCloud: { value: null }, uCTexel: { value: new THREE.Vector2(1, 1) },
+            uInvProj: { value: new THREE.Matrix4() }, uCamWorld: { value: new THREE.Matrix4() }, uCam: { value: new THREE.Vector3() },
+            uNear: { value: 1 }, uFar: { value: 1000 },
+            uSunDir: shared.uSunDir, uSunColor: shared.uSunColor, uHaze: shared.uHaze,
+        };
+        this.q = quad(/* glsl */ `
+            #include <packing>
+            uniform sampler2D tScene, tDepth, tCloud; uniform vec2 uCTexel;
+            uniform float uNear, uFar; uniform mat4 uInvProj, uCamWorld; uniform vec3 uCam, uSunDir, uSunColor, uHaze;
+            varying vec2 vUv;
+            float lz(vec2 uv){ float d = texture2D(tDepth, uv).x; return d >= 0.99999 ? 1e7 : -perspectiveDepthToViewZ(d, uNear, uFar); }
+            // The clouds are marched at reduced size. Stretched up plainly, each cloud pixel
+            // straddling the dragon's outline blends clear air into the cloud beside it (and
+            // cloud onto the dragon): a fuzzy halo. Instead, of the four nearest cloud pixels,
+            // lean on the ones marched to about the same depth as this screen pixel.
+            vec4 cloudAt(vec2 uv){
+                vec2 st = uv / uCTexel - 0.5, i0 = floor(st), f = st - i0;
+                float z0 = lz(uv);
+                vec4 acc = vec4(0.0); float ws = 0.0;
+                for (int j = 0; j < 2; j++) for (int i = 0; i < 2; i++) {
+                    vec2 tuv = (i0 + vec2(float(i), float(j)) + 0.5) * uCTexel;
+                    float bw = (i == 0 ? 1.0 - f.x : f.x) * (j == 0 ? 1.0 - f.y : f.y) + 1e-3;
+                    float rel = abs(lz(tuv) - z0) / max(min(lz(tuv), z0), 1.0);
+                    // (far off, a plain blend: there it only softens cloud against cloud)
+                    rel *= smoothstep(2500.0, 700.0, min(lz(tuv), z0));
+                    float w = bw / (0.01 + rel * rel * 400.0);
+                    acc += texture2D(tCloud, tuv) * w; ws += w;
+                }
+                return acc / ws;
+            }
+            ${HAZE_GLSL}
+            void main(){
+                vec4 base = texture2D(tScene, vUv), cl = cloudAt(vUv);
+                // (alpha still marks foliage for the averaging, but not where cloud hides it)
+                gl_FragColor = vec4(hazeOver(base.rgb * cl.a + cl.rgb, vUv), mix(1.0, base.a, cl.a));
+            }`, this.u);
+    }
+
+    render(renderer, writeBuffer, readBuffer) {
+        const u = this.u, cam = this.camera;
+        u.tScene.value = readBuffer.texture; u.tDepth.value = readBuffer.depthTexture;
+        u.tCloud.value = this.clouds.texture;
+        u.uCTexel.value.set(1 / this.clouds.target.width, 1 / this.clouds.target.height);
+        u.uInvProj.value.copy(cam.projectionMatrixInverse); u.uCamWorld.value.copy(cam.matrixWorld); u.uCam.value.copy(cam.position);
+        u.uNear.value = cam.near; u.uFar.value = cam.far;
+        renderer.setRenderTarget(this.target);
+        this.q.render(renderer);
+    }
+
+    setSize(w, h) { this.target.setSize(w, h); }
+
+    get texture() { return this.target.texture; }
+}
 
 // ---- temporal anti-aliasing ---------------------------------------------------------------
 // The trick most big games lean on for foliage. Every frame the camera is nudged by a
@@ -31,19 +120,20 @@ const quad = (frag, uniforms) => new FullScreenQuad(new THREE.ShaderMaterial({ v
 // with the camera, so pixels near it are looked up with the dragon's own motion.
 const HALTON = [[0, -0.167], [-0.25, 0.167], [0.25, -0.389], [-0.375, -0.056], [0.125, 0.278], [-0.125, -0.278], [0.375, 0.056], [-0.438, 0.389]];
 export class TAAPass extends Pass {
-    constructor(camera) {
+    constructor(camera, blend) {
         super();
         this.camera = camera;
+        this.blend = blend;     // the scene with clouds laid over it, when they're on
         this.needsSwap = false;
         const opt = { type: THREE.HalfFloatType, depthBuffer: false, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter };
         this.hist = [new THREE.WebGLRenderTarget(1, 1, opt), new THREE.WebGLRenderTarget(1, 1, opt)];
         this.u = {
-            tCur: { value: null }, tHist: { value: null }, tDepth: { value: null }, uTexel: { value: new THREE.Vector2() }, uReset: { value: 1 },
+            tCur: { value: null }, tHist: { value: null }, tDepth: { value: null }, tCloud: { value: null }, uClouds: { value: 0 }, uTexel: { value: new THREE.Vector2() }, uHTexel: { value: new THREE.Vector2(1, 1) }, uReset: { value: 1 }, uEye: { value: new THREE.Vector3() },
             uInvVP: { value: new THREE.Matrix4() }, uPrevVP: { value: new THREE.Matrix4() }, uCurVP: { value: new THREE.Matrix4() },
             uDragon: { value: new THREE.Vector3(0, -1e6, 0) }, uDragonMove: { value: new THREE.Vector3() },
         };
         this.q = quad(/* glsl */ `
-            uniform sampler2D tCur, tHist, tDepth; uniform vec2 uTexel; uniform float uReset;
+            uniform sampler2D tCur, tHist, tDepth, tCloud; uniform float uClouds; uniform vec2 uTexel, uHTexel; uniform vec3 uEye; uniform float uReset;
             uniform mat4 uInvVP, uPrevVP, uCurVP; uniform vec3 uDragon, uDragonMove;
             varying vec2 vUv;
             // work on compressed brightness, so one very bright pixel (the sun, a glint) can't flicker
@@ -56,10 +146,10 @@ export class TAAPass extends Pass {
             // A plain smooth lookup blurs the picture a little more every frame the camera
             // moves, which is what made everything look out of focus.
             vec3 histSharp(vec2 uv){
-                vec2 pos = uv / uTexel, c1 = floor(pos - 0.5) + 0.5, f = pos - c1;
+                vec2 pos = uv / uHTexel, c1 = floor(pos - 0.5) + 0.5, f = pos - c1;
                 vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
                 vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f);
-                vec2 w12 = w1 + w2, t0 = (c1 - 1.0) * uTexel, t3 = (c1 + 2.0) * uTexel, t12 = (c1 + w2 / w12) * uTexel;
+                vec2 w12 = w1 + w2, t0 = (c1 - 1.0) * uHTexel, t3 = (c1 + 2.0) * uHTexel, t12 = (c1 + w2 / w12) * uHTexel;
                 vec4 r = vec4(texture2D(tHist, vec2(t12.x, t0.y)).rgb, 1.0) * (w12.x * w0.y)
                        + vec4(texture2D(tHist, vec2(t0.x, t12.y)).rgb, 1.0) * (w0.x * w12.y)
                        + vec4(texture2D(tHist, vec2(t12.x, t12.y)).rgb, 1.0) * (w12.x * w12.y)
@@ -90,7 +180,16 @@ export class TAAPass extends Pass {
                 mn = max(mn, m1 - 1.25 * sd); mx = min(mx, m1 + 1.25 * sd);
                 vec4 w = uInvVP * vec4(vUv * 2.0 - 1.0, d * 2.0 - 1.0, 1.0);
                 vec3 wp = w.xyz / w.w, was = wp;
-                if (d < 0.99999 && distance(wp, uDragon) < 26.0) was -= uDragonMove;
+                bool dragon = d < 0.99999 && distance(wp, uDragon) < 26.0;
+                if (dragon) was -= uDragonMove;
+                // where cloud covers what is behind it, follow the cloud: it drifts past nearer than that
+                if (uClouds > 0.5 && !dragon && texture2D(tCloud, vUv).a < 0.5) {
+                    vec3 D = normalize(wp - uEye);
+                    if (abs(D.y) > 1e-4) {
+                        float ta = (${DECK_BASE.toFixed(1)} - uEye.y) / D.y, tb = (${DECK_TOP.toFixed(1)} - uEye.y) / D.y;
+                        if (max(ta, tb) > 0.0) was = wp = uEye + D * min(max(min(ta, tb), 400.0), distance(wp, uEye));
+                    }
+                }
                 vec4 pc = uPrevVP * vec4(was, 1.0), cc = uCurVP * vec4(wp, 1.0);
                 vec2 vel = (pc.xy / pc.w - cc.xy / cc.w) * 0.5;
                 vec2 huv = vUv + vel;
@@ -99,8 +198,18 @@ export class TAAPass extends Pass {
                 h = clamp(h, mn, mx);
                 // more of the new frame where the picture is moving fast (crisp in motion,
                 // smoothest when still)
-                float k = mix(0.12, 0.4, clamp(length(vel / uTexel) / 16.0, 0.0, 1.0));
-                k = max(k, leaf * 0.55);
+                float speed = length(vel / uTexel);
+                float k = mix(0.07, 0.3, clamp(speed / 16.0, 0.0, 1.0));
+                // leaves near the camera sway by whole pixels, so they lean on the new frame;
+                // further off the sway is too small to see, and leaning on the new frame only
+                // let the sub-pixel nudges through, as a flicker over every distant forest
+                k = max(k, leaf * mix(0.4, 0.1, smoothstep(60.0, 350.0, distance(wp, uEye))));
+                // where old and new disagree in a slow picture it is usually a thin edge that
+                // this frame's nudge hit or missed: change over gently, or it blinks
+                float bc = max(c.r, max(c.g, c.b)), bh = max(h.r, max(h.g, h.b));
+                k *= 1.0 - 0.5 * clamp(abs(bc - bh) / max(max(bc, bh), 0.2) * 2.0, 0.0, 1.0) * (1.0 - clamp(speed / 8.0, 0.0, 1.0));
+                // its wings beat and roll, which the look-up doesn't follow: no trails behind them
+                if (dragon) k = mix(0.12, 0.4, clamp(speed / 16.0, 0.0, 1.0));
                 gl_FragColor = vec4(ok(itm(mix(h, c, k))), 1.0);
             }`, this.u);
         this.w = this.h = 1;
@@ -113,9 +222,9 @@ export class TAAPass extends Pass {
 
     setSize(w, h) {
         this.w = w; this.h = h;
-        for (const t of this.hist) t.setSize(w, h);
         this.u.uTexel.value.set(1 / w, 1 / h);
-        this.reset = true;
+        // The running average keeps its old size until the next frame has read it. (Starting
+        // it afresh showed one raw, jagged frame every time the game adjusted its sharpness.)
     }
 
     // Call just before the scene is drawn: shifts the view by a fraction of a pixel.
@@ -144,7 +253,13 @@ export class TAAPass extends Pass {
         // a jump (respawn, a new view): start the average afresh
         if (cam.position.distanceTo(this.lastCam) > 400) this.reset = true;
         u.uReset.value = this.reset ? 1 : 0;
-        u.tCur.value = readBuffer.texture; u.tDepth.value = readBuffer.depthTexture; u.tHist.value = read.texture;
+        const clouds = this.blend?.enabled;
+        u.uClouds.value = clouds ? 1 : 0;
+        u.tCloud.value = clouds ? this.blend.clouds.texture : null;
+        u.tCur.value = clouds ? this.blend.texture : readBuffer.texture; u.tDepth.value = readBuffer.depthTexture; u.tHist.value = read.texture;
+        u.uHTexel.value.set(1 / read.width, 1 / read.height);
+        u.uEye.value.copy(cam.position);
+        if (write.width !== this.w || write.height !== this.h) write.setSize(this.w, this.h);
         renderer.setRenderTarget(write);
         this.q.render(renderer);
         this.hist.reverse();
@@ -244,39 +359,20 @@ export class FinalPass extends Pass {
         this.camera = camera;
         this.clouds = clouds; this.rays = rays; this.bloom = bloom; this.taa = taa;
         this.u = {
-            tScene: { value: null }, tDepth: { value: null }, tCloud: { value: null }, tRays: { value: null }, tBloom: { value: null },
+            tScene: { value: null }, tDepth: { value: null }, tRays: { value: null }, tBloom: { value: null },
             uClouds: { value: 0 }, uRays: { value: 0 }, uBloom: { value: 0.32 }, uExposure: { value: 1 },
             uSTexel: { value: new THREE.Vector2(1, 1) }, uSharp: { value: 0.55 },
             uInvProj: { value: new THREE.Matrix4() }, uCamWorld: { value: new THREE.Matrix4() }, uCam: { value: new THREE.Vector3() },
-            uNear: { value: 1 }, uFar: { value: 1000 }, uCTexel: { value: new THREE.Vector2(1, 1) },
+            uNear: { value: 1 }, uFar: { value: 1000 },
             uSunDir: shared.uSunDir, uSunColor: shared.uSunColor, uHaze: shared.uHaze,
             ...grade,
         };
         this.q = quad(/* glsl */ `
             #include <packing>
-            uniform sampler2D tScene, tDepth, tCloud, tRays, tBloom;
+            uniform sampler2D tScene, tDepth, tRays, tBloom;
             uniform float uClouds, uRays, uBloom, uExposure, uNear, uFar;
-            uniform mat4 uInvProj, uCamWorld; uniform vec3 uCam, uSunDir, uSunColor, uHaze; uniform vec2 uCTexel, uSTexel; uniform float uSharp;
-            float lz(vec2 uv){ float d = texture2D(tDepth, uv).x; return d >= 0.99999 ? 1e7 : -perspectiveDepthToViewZ(d, uNear, uFar); }
-            // The clouds are marched at reduced size. Stretched up plainly, each cloud pixel
-            // straddling the dragon's outline blends clear air into the cloud beside it (and
-            // cloud onto the dragon): a fuzzy halo. Instead, of the four nearest cloud pixels,
-            // lean on the ones marched to about the same depth as this screen pixel.
-            vec4 cloudAt(vec2 uv){
-                vec2 st = uv / uCTexel - 0.5, i0 = floor(st), f = st - i0;
-                float z0 = lz(uv);
-                vec4 acc = vec4(0.0); float ws = 0.0;
-                for (int j = 0; j < 2; j++) for (int i = 0; i < 2; i++) {
-                    vec2 tuv = (i0 + vec2(float(i), float(j)) + 0.5) * uCTexel;
-                    float bw = (i == 0 ? 1.0 - f.x : f.x) * (j == 0 ? 1.0 - f.y : f.y) + 1e-3;
-                    float rel = abs(lz(tuv) - z0) / max(min(lz(tuv), z0), 1.0);
-                    // (far off, a plain blend: there it only softens cloud against cloud)
-                    rel *= smoothstep(2500.0, 700.0, min(lz(tuv), z0));
-                    float w = bw / (0.01 + rel * rel * 400.0);
-                    acc += texture2D(tCloud, tuv) * w; ws += w;
-                }
-                return acc / ws;
-            }
+            uniform mat4 uInvProj, uCamWorld; uniform vec3 uCam, uSunDir, uSunColor, uHaze; uniform vec2 uSTexel; uniform float uSharp;
+            ${HAZE_GLSL}
             uniform float uTime, uSplit, uSat, uContrast, uVignette, uGrain, uFringe;
             uniform vec3 uShadowTint, uHighTint;
             varying vec2 vUv;
@@ -309,27 +405,7 @@ export class FinalPass extends Pass {
                     vec2 o = cc * r2 * uFringe;
                     col.r = texture2D(tScene, vUv - o).r; col.b = texture2D(tScene, vUv + o).b;
                 }
-                if (uClouds > 0.5) {
-                    vec4 cl = cloudAt(vUv);
-                    col = col * cl.a + cl.rgb;
-                }
-                {
-                    // low-lying haze: thickest at the deck, thinning with height, warm toward the sun
-                    vec4 vp = uInvProj * vec4(vUv * 2.0 - 1.0, 1.0, 1.0);
-                    vec3 vdir = normalize(vp.xyz / vp.w);
-                    vec3 D = normalize(mat3(uCamWorld) * vdir);
-                    float depth = texture2D(tDepth, vUv).x;
-                    if (depth < 0.99999) {
-                        float tScene = perspectiveDepthToViewZ(depth, uNear, uFar) / vdir.z;
-                        float tEnd = min(tScene, 60000.0);
-                        float k = 0.00045;
-                        float y0 = uCam.y - ${DECK_TOP.toFixed(1)};
-                        float hd = abs(D.y) > 1e-3 ? (exp(-k * max(y0, 0.0)) - exp(-k * max(y0 + D.y * tEnd, 0.0))) / (k * D.y) : exp(-k * max(y0, 0.0)) * tEnd;
-                        float haze = 1.0 - exp(-max(hd, 0.0) * 0.000016);
-                        vec3 hz = mix(uHaze, uSunColor * 0.9, pow(max(dot(D, uSunDir), 0.0), 6.0) * 0.4);
-                        col = mix(col, hz, haze);
-                    }
-                }
+                if (uClouds < 0.5) col = hazeOver(col, vUv);     // (with clouds, already laid over the scene)
                 if (uRays > 0.5) col += texture2D(tRays, vUv).rgb;
                 col += texture2D(tBloom, vUv).rgb * uBloom;
                 col = toSRGB(hwAces(col));
@@ -341,7 +417,8 @@ export class FinalPass extends Pass {
                 l = dot(col, vec3(0.2126, 0.7152, 0.0722));
                 col = mix(vec3(l), col, uSat);
                 col *= 1.0 - uVignette * smoothstep(0.08, 0.55, r2 * 1.6);
-                float g = hash(vUv * 1731.0 + fract(uTime * 13.7)) - 0.5;
+                // a still, barely visible speckle that keeps smooth skies from banding
+                float g = hash(vUv * 1731.0) - 0.5;
                 col += g * uGrain * (1.2 - l);
                 gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
             }`, this.u);
@@ -354,10 +431,6 @@ export class FinalPass extends Pass {
         u.tScene.value = this.taa?.enabled ? this.taa.texture : readBuffer.texture;
         u.tDepth.value = readBuffer.depthTexture;
         u.uClouds.value = this.clouds?.enabled ? 1 : 0;
-        if (u.uClouds.value) {
-            u.tCloud.value = this.clouds.texture;
-            u.uCTexel.value.set(1 / this.clouds.target.width, 1 / this.clouds.target.height);
-        }
         u.uRays.value = this.rays?.enabled ? 1 : 0;
         if (u.uRays.value) u.tRays.value = this.rays.target.texture;
         u.tBloom.value = this.bloom.texture;

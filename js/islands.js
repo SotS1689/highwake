@@ -73,14 +73,18 @@ function smoothNoise(x, y, z) {
     const m = (a, b, t) => a + (b - a) * t;
     return m(m(m(h(0, 0, 0), h(1, 0, 0), u), m(h(0, 1, 0), h(1, 1, 0), u), v), m(m(h(0, 0, 1), h(1, 0, 1), u), m(h(0, 1, 1), h(1, 1, 1), u), v), w);
 }
-// the wood seen from very far: without its hair-thin twigs
+// the wood seen from further off: without its hair-thin twigs, then without thin ones too
+// (the leaves hide them, and each sprig group carries a twig of its own)
 function barkLods(g) {
-    const P = g.attributes.position, I = Array.from(g.index.array), thick = [], a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3();
+    const P = g.attributes.position, I = Array.from(g.index.array), thick = [], thicker = [], a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3();
     for (let i = 0; i < I.length; i += 3) {
         a.fromBufferAttribute(P, I[i]); b.fromBufferAttribute(P, I[i + 1]); c.fromBufferAttribute(P, I[i + 2]);
-        if (Math.min(a.distanceTo(b), b.distanceTo(c), c.distanceTo(a)) > 0.7) thick.push(I[i], I[i + 1], I[i + 2]);
+        const w = Math.min(a.distanceTo(b), b.distanceTo(c), c.distanceTo(a));
+        if (w > 0.7) thick.push(I[i], I[i + 1], I[i + 2]);
+        if (w > 1.1) thicker.push(I[i], I[i + 1], I[i + 2]);
     }
-    setLods(g, [I, I, thick]);
+    setLods(g, [I, thick, thicker]);
+    g.userData.wood = true;
     // slow changes of colour and bark pattern along the wood (barkMaterial)
     const slow = new Float32Array(P.count * 2);
     for (let i = 0; i < P.count; i++) {
@@ -537,6 +541,8 @@ class Vegetation {
         this.groundRange = 300;  // ground cover (0: none)
         this.vineHi = 500;       // detailed vines within this distance of the camera
         this.hiTrees = 340;      // at most this many detailed trees at once (the nearest)
+        this.leafReach = 1;      // how far out trees keep their full leaves (1: all six sprigs to 160 m)
+        this.barkReach = 1;      // the same for their thin twigs
         this.vineSwap = new NearSwap(scene, 200);
         this.ground = kit ? new Ground(scene) : null;
         this.CHUNK = 190;        // forest patch size for the near trees (small, so only close trees get full detail)
@@ -551,7 +557,7 @@ class Vegetation {
         // patches further off are drawn with fewer, larger sprigs and plainer wood
         if (lods) im.onBeforeRender = (r, s, cam) => {
             const b = im.boundingSphere, away = _camPos.setFromMatrixPosition(cam.matrixWorld).distanceTo(b.center) - b.radius * 0.5;
-            const k = this.hiTrees > 300 ? 1 : 0.65;
+            const k = geo.userData.wood ? this.barkReach : this.leafReach;
             geo.setDrawRange(...lods[away > 480 * k ? 2 : away > 160 * k ? 1 : 0]);
         };
         this.scene.add(im);

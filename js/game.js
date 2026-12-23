@@ -16,7 +16,7 @@ import { Vessel, Input, ChaseCamera } from "./vessel.js";
 import { Audio } from "./audio.js";
 import { Cinematic } from "./cinematic.js";
 import { VolumetricClouds } from "./volclouds.js";
-import { BloomPass, FinalPass, TAAPass } from "./post.js";
+import { BloomPass, CloudBlendPass, FinalPass, TAAPass } from "./post.js";
 import { loadDragonModel } from "./dragonModel.js";
 
 export const ACHIEVEMENTS = [
@@ -52,10 +52,10 @@ const SAVE_KEY = "highwake.save.v1";
 // crag: how far off the broken panels on the cliffs are drawn (the cracks in the rock's own picture show at any distance);
 // hiTrees: the most detailed trees drawn at once (the nearest ones)
 const QUALITY = {
-    low: { tree: 0.35, treeFull: -600, vine: 150, rock: 180, crag: 0, hiTrees: 80, ground: 150, treeHi: 320, px: 1, bloom: true, veg: 3500, shadow: 0, rays: 0, grain: 0, clouds: 0, msaa: 0 },
-    medium: { tree: 0.6, treeFull: 300, vine: 300, rock: 220, crag: 1200, hiTrees: 180, ground: 240, treeHi: 500, px: 1, bloom: true, veg: 6000, shadow: 1024, rays: 0, grain: 0, clouds: 0, msaa: 0 },
-    high: { tree: 1, treeFull: 700, vine: 500, rock: 500, crag: 2500, hiTrees: 340, ground: 340, treeHi: 700, px: 1.25, bloom: true, veg: 9000, shadow: 2048, rays: 32, clouds: 24, cloudScale: 0.4, msaa: 0 },
-    ultra: { tree: 1.6, treeFull: 1200, vine: 800, rock: 700, crag: 4000, hiTrees: 800, ground: 480, treeHi: 1000, px: 2, bloom: true, veg: 14000, shadow: 4096, rays: 64, clouds: 40, cloudScale: 0.5, msaa: 0 },
+    low: { tree: 0.35, treeFull: -600, vine: 150, rock: 180, crag: 0, hiTrees: 50, leafReach: 1.5, barkReach: 0.8, ground: 150, treeHi: 320, px: 1, bloom: true, veg: 3500, shadow: 0, rays: 0, grain: 0, clouds: 0, msaa: 0 },
+    medium: { tree: 0.6, treeFull: 300, vine: 300, rock: 220, crag: 1200, hiTrees: 110, leafReach: 1.5, barkReach: 0.8, ground: 240, treeHi: 500, px: 1, bloom: true, veg: 6000, shadow: 1024, rays: 0, grain: 0, clouds: 0, msaa: 0 },
+    high: { tree: 1, treeFull: 700, vine: 500, rock: 500, crag: 2500, hiTrees: 210, leafReach: 2, barkReach: 1.2, ground: 340, treeHi: 700, px: 1.25, bloom: true, veg: 9000, shadow: 2048, rays: 32, clouds: 24, cloudScale: 0.4, msaa: 0 },
+    ultra: { tree: 1.6, treeFull: 1200, vine: 800, rock: 700, crag: 4000, hiTrees: 500, leafReach: 2, barkReach: 1.2, ground: 480, treeHi: 1000, px: 2, bloom: true, veg: 14000, shadow: 4096, rays: 64, clouds: 40, cloudScale: 0.5, msaa: 0 },
 };
 
 export class Game {
@@ -248,7 +248,7 @@ export class Game {
         this.vegRange = q.veg;
         this.treeDetail = [q.treeFull, q.tree * 3500];
         if (this.creatures) this.creatures.detail = q.tree;
-        if (this.veg) { this.veg.hiRange = q.treeHi; this.veg.groundRange = q.ground; this.veg.vineHi = q.vine; this.veg.hiTrees = q.hiTrees; if (this.veg.rocks) { this.veg.rocks.hiRange = q.rock; this.veg.rocks.cragRange = q.crag; }
+        if (this.veg) { this.veg.hiRange = q.treeHi; this.veg.groundRange = q.ground; this.veg.vineHi = q.vine; this.veg.hiTrees = q.hiTrees; this.veg.leafReach = q.leafReach; this.veg.barkReach = q.barkReach; if (this.veg.rocks) { this.veg.rocks.hiRange = q.rock; this.veg.rocks.cragRange = q.crag; }
         shared.uRockFine.value = q.crag > 2000 ? 1 : 0; }
         this.vessel?.dragon.setShadows(this.sky.sun, q.shadow);
         if (q.bloom && !this.composer) {
@@ -258,11 +258,14 @@ export class Game {
             rt.depthTexture = new THREE.DepthTexture(innerWidth, innerHeight);
             this.composer = new EffectComposer(this.renderer, rt);
             this.composer.addPass(new RenderPass(this.scene, this.camera));
-            this.taa = new TAAPass(this.camera);
-            this.composer.addPass(this.taa);
             this.vclouds = new VolumetricClouds(this.sky, this.camera);
             this.composer.addPass(this.vclouds);
+            this.cloudBlend = new CloudBlendPass(this.camera, this.vclouds);
+            this.composer.addPass(this.cloudBlend);
+            this.taa = new TAAPass(this.camera, this.cloudBlend);
+            this.composer.addPass(this.taa);
             this.cine = new Cinematic();
+            this.cine.rays.taa = this.taa;
             this.composer.addPass(this.cine.rays);
             this.bloom = new BloomPass();
             this.bloom.taa = this.taa;
@@ -279,7 +282,7 @@ export class Game {
         this.cine?.setQuality(q);
         // volumetric clouds replace the flat cloud deck where the GPU can afford them
         const vol = q.bloom && q.clouds > 0;
-        if (this.vclouds) { this.vclouds.enabled = vol; this.vclouds.reset = true; this.vclouds.setSteps(q.clouds || 24); }
+        if (this.vclouds) { this.vclouds.enabled = this.cloudBlend.enabled = vol; this.vclouds.reset = true; this.vclouds.setSteps(q.clouds || 24); }
         this.sky.sea.visible = !vol;
         this.useComposer = q.bloom;
         this.resize();

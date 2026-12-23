@@ -106,9 +106,9 @@ export function meshEntity(e) {
     const eps = c * 0.6;
     const nz2 = e.noise;
     const H = e.h || 100;
-    // a quarter as many trees as there used to be, each about a third larger: open
-    // woodland of big trees, and the drawing time saved goes into each tree and into a
-    // sharper picture
+    // a quarter as many trees as there used to be, each about a third larger, and thinTrees
+    // then keeps half of those: open woodland of big trees, and the drawing time saved goes
+    // into each tree and into a sharper picture
     const treeChance = 0.25 * (e.trees || 0) * (c * c) / (30 * 30);
     const vineChance = (c * c) / (32 * 32);
     const isBridge = e.kind === "bridge";
@@ -178,7 +178,33 @@ export function meshEntity(e) {
         position: new Float32Array(pos),
         normal, color, glow,
         index: new Uint32Array(idx),
-        trees: new Float32Array(trees),
+        trees: new Float32Array(thinTrees(trees, 0.5, (e.seed || 1) * 53 + 11)),
         vines: new Float32Array(vines),
     };
+}
+
+// Keep only a share of the trees (x, y, z, size, kind for each), taking them from where they
+// stand closest together, so thinning leaves no bald patches. The smaller of the two closest
+// goes. Every tree has its own liking for company, so groves and gaps stay uneven.
+function thinTrees(trees, keep, seed) {
+    const n = trees.length / 5, rand = mulberry32(seed);
+    const alive = new Array(n).fill(true), near = new Int32Array(n), gap = new Float64Array(n);
+    const room = Array.from({ length: n }, () => 0.6 + rand() * 0.8);
+    const find = (i) => {
+        near[i] = -1; gap[i] = Infinity;
+        for (let j = 0; j < n; j++) {
+            if (j === i || !alive[j]) continue;
+            const d = Math.hypot(trees[i * 5] - trees[j * 5], trees[i * 5 + 1] - trees[j * 5 + 1], trees[i * 5 + 2] - trees[j * 5 + 2]) * room[i] * room[j];
+            if (d < gap[i]) { gap[i] = d; near[i] = j; }
+        }
+    };
+    for (let i = 0; i < n; i++) find(i);
+    for (let left = n, want = Math.ceil(n * keep); left > want; left--) {
+        let a = -1;
+        for (let i = 0; i < n; i++) if (alive[i] && (a < 0 || gap[i] < gap[a])) a = i;
+        const b = near[a], out = b >= 0 && trees[b * 5 + 3] < trees[a * 5 + 3] ? b : a;
+        alive[out] = false;
+        for (let i = 0; i < n; i++) if (alive[i] && near[i] === out) find(i);
+    }
+    return trees.filter((_, i) => alive[Math.floor(i / 5)]);
 }

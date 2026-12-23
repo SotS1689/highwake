@@ -5,8 +5,8 @@
 // It reads the scene's depth so islands, whales and the dragon sit inside the clouds
 // correctly, then adds low-lying haze in the same march: aerial perspective that
 // thickens toward the deck and warms toward the sun.
-// Performance: the march runs at reduced resolution into its own target; the single
-// final pass (post.js) lays it over the scene and adds the haze, which is analytic.
+// Performance: the march runs at reduced resolution into its own target; CloudBlendPass
+// (post.js) lays it over the scene and adds the haze, which is analytic.
 
 import * as THREE from "three";
 import { Pass, FullScreenQuad } from "three/addons/postprocessing/Pass.js";
@@ -232,9 +232,9 @@ export class VolumetricClouds extends Pass {
     setSize(w, h) {
         const cw = Math.max(1, Math.round(w * this.scale)), ch = Math.max(1, Math.round(h * this.scale));
         this.target.setSize(cw, ch);
-        for (const t of this.hist) t.setSize(cw, ch);
         this.ru.uTexel.value.set(1 / cw, 1 / ch);
-        this.reset = true;
+        // (the history keeps its old size until the next frame has read it: starting afresh
+        // showed one raw, speckled frame at every change of drawing size)
         this.u.uTexel.value.set(1 / w, 1 / h);
     }
 
@@ -259,6 +259,7 @@ export class VolumetricClouds extends Pass {
         r.uCam.value.copy(cam.position); r.uNear.value = cam.near; r.uFar.value = cam.far;
         r.uPrevVP.value.copy(this.prevVP);
         r.uReset.value = this.reset ? 1 : 0;
+        if (write.width !== this.target.width || write.height !== this.target.height) write.setSize(this.target.width, this.target.height);
         renderer.setRenderTarget(write);
         this.resolveQuad.render(renderer);
         this.hist.reverse();
